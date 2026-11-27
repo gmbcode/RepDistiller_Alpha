@@ -1,5 +1,6 @@
 """Dataset splits, stable IDs, and dynamically padded batches."""
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 
@@ -96,6 +97,27 @@ def tokenize(dataset, text_columns, tokenizer, max_length, example_ids):
                        remove_columns=dataset.column_names, keep_in_memory=True)
 
 
+def splits_content_hash(splits):
+    """Deterministic SHA-256 over tokenized inputs and labels, independent of library versions."""
+    digest = hashlib.sha256()
+    for name in sorted(splits):
+        split = splits[name]
+        digest.update(f"split:{name}:{len(split)}\n".encode("utf-8"))
+        fields = [col for col in ("example_id", "labels", "input_ids", "attention_mask", "token_type_ids")
+                  if col in split.column_names]
+        for field_name in fields:
+            digest.update(f"field:{field_name}\n".encode("utf-8"))
+            for value in split[field_name]:
+                if isinstance(value, str):
+                    digest.update(value.encode("utf-8"))
+                elif isinstance(value, int):
+                    digest.update(value.to_bytes(8, "little", signed=True))
+                else:
+                    digest.update(np.asarray(value, dtype=np.int32).tobytes())
+                digest.update(b"\x00")
+    return digest.hexdigest()[:16]
+
+
 def prepare_task(task, tokenizer, max_length=128, revision=None, split_seed=2026,
                  tune_fraction=0.1, train_limit=None, eval_limit=None, raw=None):
     dataset_args, text_columns, evaluation_split, num_labels = TASKS[task]
@@ -121,6 +143,7 @@ def prepare_task(task, tokenizer, max_length=128, revision=None, split_seed=2026
         "task": task, "dataset": list(dataset_args), "revision": revision,
         "max_length": max_length, "split_seed": split_seed, "tune_fraction": tune_fraction,
         "split_ids_hash": config_id(split_ids), "tokenizer_hash": config_id(tokenizer_config),
+        "content_hash": splits_content_hash(splits),
     }
     metadata = {
         "dataset_fingerprints": {split: raw[split]._fingerprint

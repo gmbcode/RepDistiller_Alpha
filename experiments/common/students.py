@@ -2,7 +2,7 @@
 
 import torch
 from torch import nn
-from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence, pad_packed_sequence
 
 from train_nlp_crd import TransformerStudentClassifier
 
@@ -11,8 +11,14 @@ class RecurrentEncoder(nn.Module):
     def __init__(self, vocab_size, embedding_size, hidden, layers, dropout, pad_id, cell, directions):
         super().__init__()
         self.embedding = nn.Embedding(vocab_size, embedding_size, padding_idx=pad_id)
-        self.recurrent = cell(embedding_size, hidden, num_layers=layers, batch_first=True,
-                              bidirectional=directions == 2, dropout=dropout if layers > 1 else 0)
+        # Stack 1-layer cuDNN RNNs with explicit inter-layer dropout on packed.data:
+        # exact same parameter count and math, while avoiding cuDNN multi-layer RNN dropout teardown bugs.
+        self.layers = nn.ModuleList([
+            cell(embedding_size if layer_idx == 0 else hidden * directions, hidden,
+                 num_layers=1, batch_first=True, bidirectional=directions == 2)
+            for layer_idx in range(layers)
+        ])
+        self.layer_dropout = nn.Dropout(dropout if layers > 1 else 0.0)
         self.output_size = hidden * directions
 
     def forward(self, input_ids, attention_mask):
@@ -20,8 +26,16 @@ class RecurrentEncoder(nn.Module):
         lengths = attention_mask.sum(dim=1).clamp_min(1)
         # Packing stops the backward recurrence before it reaches right padding.
         packed = pack_padded_sequence(tokens, lengths.cpu(), batch_first=True, enforce_sorted=False)
-        encoded, _ = self.recurrent(packed)
-        values, _ = pad_packed_sequence(encoded, batch_first=True, total_length=tokens.shape[1])
+        for layer_idx, layer in enumerate(self.layers):
+            packed, _ = layer(packed)
+            if layer_idx + 1 < len(self.layers) and self.layer_dropout.p > 0:
+                packed = PackedSequence(
+                    self.layer_dropout(packed.data),
+                    packed.batch_sizes,
+                    packed.sorted_indices,
+                    packed.unsorted_indices,
+                )
+        values, _ = pad_packed_sequence(packed, batch_first=True, total_length=tokens.shape[1])
         return (values * attention_mask.unsqueeze(-1)).sum(dim=1) / lengths.unsqueeze(1)
 
 

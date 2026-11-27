@@ -13,6 +13,7 @@ from .artifacts import config_id, copy_file, read_json, write_json
 from .data import prepare_task
 from .objectives import OBJECTIVES, ObjectiveConfig
 from .students import matched_width
+from .telemetry import StudyLogger
 from .training import FitConfig, Architecture, environment, student_run, teacher_run, teacher_targets, training_code_id, write_csv
 
 
@@ -39,7 +40,7 @@ class Study:
                  run_cases=None, report_heldout=False, model_id="bert-base-uncased", model_revision=None,
                  dataset_revisions=None, max_length=128, microbatch=32, accumulation=1, precision="bf16",
                  student_epochs=10, student_lr=1e-3, teacher_epochs=3, teacher_lr=2e-5,
-                 weight_decay=0.01, sync_every_epoch=False):
+                 weight_decay=0.01, sync_every_epoch=False, log_sync_interval=45.0):
         if mode not in {"smoke", "screening", "confirmation"}:
             raise ValueError("Choose smoke, screening, or confirmation")
         if report_heldout and mode != "confirmation":
@@ -88,6 +89,7 @@ class Study:
         self.drive_summary = self.drive / experiment / "summary" / self.campaign if self.drive else None
         self.summary.mkdir(parents=True, exist_ok=True)
         write_json(self.summary / "study.json", {**identity, "environment": environment(self.device)})
+        self.logger = StudyLogger(self.summary, self.drive_summary, sync_interval_seconds=log_sync_interval)
 
     def _publish(self, relative):
         if self.drive_summary:
@@ -96,11 +98,28 @@ class Study:
     def run(self):
         tokenizer = AutoTokenizer.from_pretrained(self.model_id, revision=self.revision)
         self._publish("study.json")
+        env = environment(self.device)
+        self.logger.log(
+            f"Study {self.experiment} ({self.campaign}) | mode={self.mode} split={self.split} "
+            f"| tasks={list(self.tasks)} cases={len(self.cases)} seeds={self.seeds} "
+            f"| sync_every_epoch={self.sync_every_epoch} | device={env['device']}",
+            event="study_start",
+            payload={"experiment": self.experiment, "campaign": self.campaign, "mode": self.mode,
+                     "split": self.split, "environment": env},
+            device=self.device, sync_now=True,
+        )
         for task in self.tasks:
             data = prepare_task(task, tokenizer, max_length=self.max_length,
                                 revision=self.revisions.get(task),
                                 train_limit=64 if self.mode == "smoke" else None,
                                 eval_limit=32 if self.mode == "smoke" else None)
+            self.logger.log(
+                f"Prepared {task} | fit={len(data.splits['fit'])} tune={len(data.splits['tune'])} "
+                f"heldout={len(data.splits['heldout'])} | content_hash={data.identity['content_hash']}",
+                event="task_prepared",
+                payload={"task": task, "content_hash": data.identity["content_hash"]},
+                device=self.device,
+            )
             teacher, caches = None, {}
             for case in self.cases:
                 objective = case.objective
@@ -124,34 +143,54 @@ class Study:
                     if teacher is None:
                         teacher = teacher_run(data, self.model_id, self.revision, self.teacher_fit,
                                               self.local, self.drive, self.device,
-                                              sync_every_epoch=self.sync_every_epoch)
-                        print(f"Teacher {teacher.run_id} | tuning accuracy "
-                              f"{read_json(teacher.restore('result.json'))['best_tune_accuracy']:.2%}")
+                                              sync_every_epoch=self.sync_every_epoch, logger=self.logger)
+                        teacher_res = read_json(teacher.restore("result.json"))
+                        self.logger.log(
+                            f"Teacher {teacher.run_id} ready | tuning accuracy {teacher_res['best_tune_accuracy']:.2%}",
+                            event="teacher_ready", payload={"teacher_run": teacher.run_id,
+                                                            "best_tune_accuracy": teacher_res["best_tune_accuracy"]},
+                            device=self.device, sync_now=True,
+                        )
                     used_teacher = teacher
                     key = case.feature if uses_feature else None
                     if key not in caches:
                         caches[key] = teacher_targets(data, teacher, case.feature, self.local, self.drive,
                                                       self.device, self.student_fit.batch_size, key is not None)
+                        self.logger.log(
+                            f"Teacher target cache {caches[key][1]} ready | feature={key or 'logits_only'}",
+                            event="targets_ready", payload={"target_id": caches[key][1], "feature": key},
+                            device=self.device, sync_now=True,
+                        )
                     targets, target_id = caches[key]
                 for seed in self.seeds:
-                    print(f"{task} | {case.label} | seed {seed}", flush=True)
+                    run_label = f"{task} | {case.label} | seed {seed}"
+                    self.logger.log(f"Starting {run_label}", event="student_start",
+                                    payload={"task": task, "case": case.label, "seed": seed}, device=self.device)
                     run = student_run(data, architecture, replace(case_fit, seed=seed), objective,
                                       used_teacher, targets, target_id, self.experiment, self.local, self.drive,
-                                      self.device, self.split, sync_every_epoch=self.sync_every_epoch)
+                                      self.device, self.split, sync_every_epoch=self.sync_every_epoch,
+                                      logger=self.logger, run_label=run_label)
                     result = read_json(run.restore("result.json"))
                     path = run.local.relative_to(self.local).as_posix()
-                    skip_keys = {"parameters", "environment", "data_metadata"}
+                    train_env = result.get("training_environment", result.get("environment", {}))
+                    eval_env = result.get("evaluation_environment", result.get("environment", {}))
+                    skip_keys = {"parameters", "environment", "training_environment",
+                                 "evaluation_environment", "data_metadata"}
                     row = {"case": case.label, "task": task, "seed": seed, "run": path,
                            "split": self.split, "architecture": case.architecture, "hidden": architecture.hidden,
                            "budget": case.budget, "feature": case.feature, "method": objective.name,
                            "epochs": case_fit.epochs, "learning_rate": case_fit.learning_rate,
                            "teacher_run": used_teacher.run_id if used_teacher else None,
                            "sampler": objective.sampler, "target": objective.target, "bank": objective.bank,
+                           "training_device": train_env.get("device"),
+                           "evaluation_device": eval_env.get("device"),
                            **{key: value for key, value in result.items() if key not in skip_keys},
                            **{f"params_{key}": value for key, value in result["parameters"].items()}}
                     relative = Path("runs") / f"{config_id({'task': task, 'case': case.label, 'seed': seed})}.json"
                     write_json(self.summary / relative, row)
                     self._publish(relative)
+        self.logger.log(f"Study {self.experiment} run loop finished", event="study_run_complete",
+                        device=self.device, sync_now=True)
 
     def _read_run(self, relative, name):
         path = self.local / relative / name
@@ -206,7 +245,8 @@ class Study:
             report.append(f"- {row.task}, {row.case}: {row.mean_accuracy:.2%} across {row.seeds} seed(s).")
         (self.summary / "summary.md").write_text("\n".join(report) + "\n", encoding="utf-8")
         self._publish("summary.md")
-        print(f"Results: {self.drive_summary or self.summary}")
+        self.logger.log(f"Exported summary tables and chart to {self.drive_summary or self.summary}",
+                        event="summary_complete", device=self.device, sync_now=True)
         return summary, paired, history
 
 

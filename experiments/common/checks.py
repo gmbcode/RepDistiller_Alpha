@@ -1,18 +1,21 @@
 """Small correctness checks and reproduction of the saved SST-2 pilot."""
 
+import json
 import tempfile
 from pathlib import Path
 
 import pandas as pd
 import torch
-from datasets import load_dataset
+from datasets import Dataset, DatasetDict, load_dataset
 from transformers import AutoTokenizer
 
 from train_nlp_crd import TransformerStudentClassifier
 from .artifacts import RunStore, load_tensors
+from .data import prepare_task
 from .objectives import (OBJECTIVES, NegativeSampler, ObjectiveConfig, StudentObjective, candidate_scores,
                          chunked_scores, hinton_kl, same_label_permutation)
 from .students import build_student
+from .telemetry import StudyLogger, memory_snapshot
 from .training import mixed_precision
 
 
@@ -95,6 +98,39 @@ def run_checks(device="cpu"):
         assert load_tensors(restored.restore("best.pt"))["epoch"] == 1
         (run.drive / "best.pt").write_bytes(b"invalid")
         assert not RunStore.exists_complete(path / "fresh", path / "drive", ("check",), {"seed": 42})
+        # Verify dataset content changes invalidate cache identity even with fixed row IDs & labels.
+        class _MiniTokenizer:
+            model_input_names = ["input_ids", "attention_mask"]
+            pad_token_id = 0
+            class _Backend:
+                def to_str(self):
+                    return json.dumps({"version": "1.0", "model": "mini"})
+            backend_tokenizer = _Backend()
+            def __call__(self, texts, truncation=True, max_length=16):
+                ids = [[(ord(ch) % 30) + 1 for ch in text[:max_length]] or [1] for text in texts]
+                return {"input_ids": ids, "attention_mask": [[1] * len(seq) for seq in ids]}
+
+        raw_a = DatasetDict({
+            "train": Dataset.from_dict({"sentence": ["good film", "great film", "bad film", "poor film"],
+                                        "label": [1, 1, 0, 0]}),
+            "validation": Dataset.from_dict({"sentence": ["nice", "awful"], "label": [1, 0]}),
+        })
+        raw_b = DatasetDict({
+            "train": Dataset.from_dict({"sentence": ["good film!", "great film", "bad film", "poor film"],
+                                        "label": [1, 1, 0, 0]}),
+            "validation": Dataset.from_dict({"sentence": ["nice", "awful"], "label": [1, 0]}),
+        })
+        task_a = prepare_task("sst2", _MiniTokenizer(), max_length=16, raw=raw_a)
+        task_b = prepare_task("sst2", _MiniTokenizer(), max_length=16, raw=raw_b)
+        assert task_a.identity["split_ids_hash"] == task_b.identity["split_ids_hash"]
+        assert task_a.identity["content_hash"] != task_b.identity["content_hash"]
+        # Verify periodic logger writes study.log & telemetry.jsonl with memory metrics and flushes to Drive.
+        snap = memory_snapshot(device)
+        assert "vram_peak_gib" in snap and "ram_rss_gib" in snap
+        logger = StudyLogger(path / "log_local", path / "log_drive", sync_interval_seconds=60.0)
+        logger.log("preflight ping", event="check", device=device, echo=False, sync_now=True)
+        assert (path / "log_drive" / "study.log").is_file()
+        assert (path / "log_drive" / "telemetry.jsonl").is_file()
     checks = [
         "Identical logits give zero KD loss",
         "Samplers honor class, anchor, and hard-neighbor rules",
@@ -103,6 +139,8 @@ def run_checks(device="cpu"):
         "Right-padding invariance for all five students",
         "Finite scalar loss and gradients for all seven objectives",
         "Milestone Drive sync, cleanup, and manifest validation",
+        "Dataset content hash detects text edits with fixed row IDs",
+        "Persistent telemetry logger syncs study.log and memory stats",
     ]
     if device.type == "cuda":
         checks.insert(5, "BF16 forward and backward for all five students")

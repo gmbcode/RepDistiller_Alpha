@@ -18,6 +18,7 @@ from .artifacts import RunStore, atomic_write, copy_file, file_digest, load_tens
 from .data import model_inputs
 from .objectives import OBJECTIVES, ObjectiveConfig, StudentObjective
 from .students import build_student, parameter_counts
+from .telemetry import memory_snapshot
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ class Architecture:
 def training_code_id():
     directory = Path(__file__).parent
     digest = hashlib.sha256()
-    for name in ("artifacts.py", "data.py", "objectives.py", "students.py", "training.py"):
+    for name in ("artifacts.py", "data.py", "objectives.py", "students.py", "telemetry.py", "training.py"):
         digest.update((directory / name).read_bytes())
     digest.update((directory.parents[1] / "train_nlp_crd.py").read_bytes())
     digest.update((directory.parents[1] / "crd" / "criterion.py").read_bytes())
@@ -96,7 +97,8 @@ def write_csv(frame, path):
     atomic_write(path, lambda temporary: frame.to_csv(temporary, index=False))
 
 
-def fit(model, data, fit_config, store, device, step, objective=None, teacher=False, sync_every_epoch=False):
+def fit(model, data, fit_config, store, device, step, objective=None, teacher=False,
+        sync_every_epoch=False, logger=None, run_label=""):
     """Checkpoint locally each epoch; publish to Drive on completion unless sync_every_epoch is True."""
     params = list(model.parameters()) + (list(objective.parameters()) if objective is not None else [])
     optimizer = torch.optim.AdamW(params, lr=fit_config.learning_rate, weight_decay=fit_config.weight_decay)
@@ -115,7 +117,11 @@ def fit(model, data, fit_config, store, device, step, objective=None, teacher=Fa
         start = saved["epoch"] + 1
         best_epoch, best_accuracy, history = saved["best_epoch"], saved["best_accuracy"], saved["history"]
         del saved
-        print(f"Resuming {store.run_id} at epoch {start}")
+        msg = f"Resuming {run_label or store.run_id} ({store.run_id}) at epoch {start}"
+        if logger is not None:
+            logger.log(msg, event="resume", payload={"run_id": store.run_id, "epoch": start}, device=device)
+        else:
+            print(msg, flush=True)
 
     for epoch in range(start, fit_config.epochs + 1):
         epoch_start = time.perf_counter()
@@ -148,10 +154,14 @@ def fit(model, data, fit_config, store, device, step, objective=None, teacher=Fa
         if accuracy > best_accuracy:
             best_epoch, best_accuracy = epoch, accuracy
             store.tensor("best.pt", {"model": model.state_dict(), "epoch": epoch}, sync=sync_every_epoch)
-        record = {"epoch": epoch, "tune_accuracy": accuracy,
-                  "seconds": time.perf_counter() - epoch_start,
+        elapsed = time.perf_counter() - epoch_start
+        mem = memory_snapshot(device)
+        record = {"epoch": epoch, "tune_accuracy": accuracy, "seconds": elapsed,
+                  "examples_per_sec": seen / max(elapsed, 1e-6),
                   "peak_allocated_bytes": (torch.cuda.max_memory_allocated(device)
-                                           if device.type == "cuda" else 0)}
+                                           if device.type == "cuda" else 0),
+                  "vram_peak_gib": mem["vram_peak_gib"],
+                  "ram_rss_gib": mem["ram_rss_gib"]}
         record.update({key: value.item() / seen for key, value in totals.items()})
         history.append(record)
         store.tensor("latest.pt", {
@@ -162,7 +172,15 @@ def fit(model, data, fit_config, store, device, step, objective=None, teacher=Fa
         write_csv(pd.DataFrame(history), store.local / "epochs.csv")
         if sync_every_epoch:
             store.mirror("epochs.csv")
-        print(f"Epoch {epoch}/{fit_config.epochs} | tuning accuracy {accuracy:.2%}", flush=True)
+        prefix = f"{run_label} | " if run_label else ""
+        loss_parts = [f"{k}={record[k]:.4f}" for k in ("loss", "ce", "kd", "feature") if k in record]
+        msg = (f"{prefix}Epoch {epoch}/{fit_config.epochs} | tune {accuracy:.2%} (best {best_accuracy:.2%} @ ep{best_epoch}) "
+               f"| {' '.join(loss_parts)} | {elapsed:.1f}s ({record['examples_per_sec']:.0f} ex/s)")
+        if logger is not None:
+            logger.log(msg, event="epoch", payload={"run_id": store.run_id, "label": run_label, **record},
+                       device=device)
+        else:
+            print(msg, flush=True)
 
     source = store.restore("best.pt")
     model.load_state_dict(load_tensors(source)["model"])
@@ -178,13 +196,18 @@ def load_teacher(model_id, revision, num_labels, checkpoint=None):
     return model
 
 
-def teacher_run(data, model_id, revision, fit_config, local, drive, device, sync_every_epoch=False):
+def teacher_run(data, model_id, revision, fit_config, local, drive, device,
+                sync_every_epoch=False, logger=None):
     identity = {"data": data.identity, "teacher": model_id, "revision": revision,
                 "fit": asdict(fit_config), "code": training_code_id()}
     store = RunStore(local, drive, ("_teachers", data.identity["task"]), identity)
     if not store.is_complete():
         seed_run(fit_config.seed)
         model = load_teacher(model_id, revision, data.num_labels).to(device)
+        label = f"teacher:{data.identity['task']}"
+        if logger is not None:
+            logger.log(f"Starting {label} ({store.run_id})", event="teacher_start",
+                       payload={"run_id": store.run_id, "task": data.identity["task"]}, device=device)
 
         def step(batch):
             with mixed_precision(device, fit_config.precision):
@@ -192,14 +215,21 @@ def teacher_run(data, model_id, revision, fit_config, local, drive, device, sync
             loss = F.cross_entropy(logits.float(), batch["labels"].to(device))
             return loss, {"loss": loss}
 
-        _, best, epoch = fit(model, data, fit_config, store, device, step, teacher=True,
-                             sync_every_epoch=sync_every_epoch)
+        history, best, epoch = fit(model, data, fit_config, store, device, step, teacher=True,
+                                   sync_every_epoch=sync_every_epoch, logger=logger, run_label=label)
+        env = environment(device)
         store.json("result.json", {"best_tune_accuracy": best, "best_epoch": epoch,
-                                   "environment": environment(device),
+                                   "training_seconds": sum(row["seconds"] for row in history),
+                                   "peak_allocated_bytes": max(row["peak_allocated_bytes"] for row in history),
+                                   "training_environment": env, "evaluation_environment": env,
                                    "data_metadata": data.metadata}, sync=False)
         store.json("split_ids.json", data.split_ids, sync=False)
         store.complete(["best.pt", "epochs.csv", "result.json", "split_ids.json"])
         store.remove("latest.pt")
+        if logger is not None:
+            logger.log(f"Completed {label} ({store.run_id}) | best tune {best:.2%} @ ep{epoch}",
+                       event="teacher_complete", payload={"run_id": store.run_id, "best_tune_accuracy": best,
+                                                          "best_epoch": epoch}, device=device, sync_now=True)
     return store
 
 
@@ -258,14 +288,19 @@ def create_student(data, architecture):
 
 
 def student_run(data, architecture, fit_config, objective_config, teacher, targets, target_id,
-                experiment, local, drive, device, report_split, sync_every_epoch=False):
+                experiment, local, drive, device, report_split, sync_every_epoch=False,
+                logger=None, run_label=""):
     identity = {"data": data.identity, "architecture": asdict(architecture), "fit": asdict(fit_config),
                 "objective": asdict(objective_config), "targets": target_id,
                 "teacher_run": teacher.run_id if teacher else None, "report_split": report_split,
                 "code": training_code_id()}
     store = RunStore(local, drive, (experiment, data.identity["task"]), identity)
     if store.is_complete():
-        print(f"Already complete | {store.run_id}")
+        msg = f"Already complete | {run_label or store.run_id} ({store.run_id})"
+        if logger is not None:
+            logger.log(msg, event="student_cached", payload={"run_id": store.run_id, "label": run_label})
+        else:
+            print(msg, flush=True)
         return store
     seed_run(fit_config.seed)
     model = create_student(data, architecture).to(device)
@@ -279,6 +314,7 @@ def student_run(data, architecture, fit_config, objective_config, teacher, targe
             logits, features = model(**model_inputs(batch, device))
         return loss_module(logits, features, batch["labels"].to(device), batch["index"].to(device))
 
+    eval_env = environment(device)
     has_resume = ((store.local / "latest.pt").exists()
                   or (store.drive is not None and (store.drive / "latest.pt").is_file()))
     tune_identity = {**identity, "report_split": "tune"}
@@ -289,25 +325,45 @@ def student_run(data, architecture, fit_config, objective_config, teacher, targe
         tuning_result = read_json(tuning_run.restore("result.json"))
         history = pd.read_csv(tuning_run.restore("epochs.csv")).to_dict("records")
         best, epoch = tuning_result["best_tune_accuracy"], tuning_result["best_epoch"]
+        training_env = tuning_result.get("training_environment", tuning_result.get("environment", eval_env))
         copy_file(tuning_run.restore("epochs.csv"), store.local / "epochs.csv")
         copy_file(tuning_run.restore("best.pt"), store.local / "best.pt")
         model.load_state_dict(load_tensors(store.local / "best.pt")["model"])
-        print(f"Using selected checkpoint from tuning run {tuning_run.run_id}")
+        msg = f"Using selected checkpoint from tuning run {tuning_run.run_id} for {run_label or store.run_id}"
+        if logger is not None:
+            logger.log(msg, event="heldout_reuse", payload={"run_id": store.run_id, "tuning_run": tuning_run.run_id})
+        else:
+            print(msg, flush=True)
     else:
+        training_env = eval_env
         history, best, epoch = fit(model, data, fit_config, store, device, step, loss_module,
-                                   sync_every_epoch=sync_every_epoch)
+                                   sync_every_epoch=sync_every_epoch, logger=logger, run_label=run_label)
     predictions = predict(model, data.loader(report_split, fit_config.batch_size), device)
     write_csv(predictions, store.local / "predictions.csv")
+    accuracy = float((predictions.prediction == predictions.label).mean())
+    training_seconds = sum(row["seconds"] for row in history)
+    peak_bytes = max(row["peak_allocated_bytes"] for row in history)
     store.json("result.json", {
-        "accuracy": float((predictions.prediction == predictions.label).mean()),
+        "accuracy": accuracy,
         "best_tune_accuracy": best, "best_epoch": epoch, "examples": len(predictions),
-        "training_seconds": sum(row["seconds"] for row in history),
-        "peak_allocated_bytes": max(row["peak_allocated_bytes"] for row in history),
+        "training_seconds": training_seconds,
+        "peak_allocated_bytes": peak_bytes,
         "parameters": {**counts, "training_only": training_only},
-        "environment": environment(device),
+        "training_environment": training_env,
+        "evaluation_environment": eval_env,
         "data_metadata": data.metadata,
     }, sync=False)
     store.json("split_ids.json", data.split_ids, sync=False)
     store.complete(["best.pt", "epochs.csv", "predictions.csv", "result.json", "split_ids.json"])
     store.remove("latest.pt")
+    if logger is not None:
+        logger.log(
+            f"Completed {run_label or store.run_id} ({store.run_id}) | {report_split} {accuracy:.2%} "
+            f"| best tune {best:.2%} @ ep{epoch} | train {training_seconds:.1f}s",
+            event="student_complete",
+            payload={"run_id": store.run_id, "label": run_label, "accuracy": accuracy,
+                     "best_tune_accuracy": best, "best_epoch": epoch, "training_seconds": training_seconds,
+                     "peak_allocated_bytes": peak_bytes},
+            device=device, sync_now=True,
+        )
     return store
