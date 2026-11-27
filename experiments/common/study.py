@@ -35,6 +35,27 @@ def cases(methods, architecture="bilstm", budget=None):
 CORE = ("kd", "kd_cosine", "kd_infonce")
 
 
+def resolve_model_revision(model_id, model_config, model_revision=None):
+    """Resolve a HuggingFace revision without assuming private config._commit_hash exists."""
+    if model_revision:
+        return model_revision
+    commit = getattr(model_config, "_commit_hash", None)
+    if commit:
+        return commit
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        cached = try_to_load_from_cache(model_id, "config.json")
+        if isinstance(cached, str):
+            parts = Path(cached).parts
+            if "snapshots" in parts:
+                idx = parts.index("snapshots")
+                if idx + 1 < len(parts):
+                    return parts[idx + 1]
+    except Exception:
+        pass
+    return None
+
+
 class Study:
     def __init__(self, experiment, cases, tasks, *, local, drive, mode="smoke", run_seeds=None,
                  run_cases=None, report_heldout=False, model_id="bert-base-uncased", model_revision=None,
@@ -62,7 +83,7 @@ class Study:
         model_config = AutoConfig.from_pretrained(model_id, revision=model_revision)
         if model_config.model_type != "bert":
             raise ValueError("The teacher cache expects a BERT sequence classifier")
-        self.revision = model_config._commit_hash or model_revision
+        self.revision = resolve_model_revision(model_id, model_config, model_revision)
         self.max_length = max_length
         all_seeds = {"smoke": [42], "screening": [42, 43, 44],
                      "confirmation": [42, 43, 44, 45, 46]}[mode]
@@ -95,6 +116,24 @@ class Study:
         if self.drive_summary:
             copy_file(self.summary / relative, self.drive_summary / relative)
 
+    def _recorded_runs(self):
+        folders = [self.summary / "runs"]
+        if self.drive_summary:
+            folders.insert(0, self.drive_summary / "runs")
+        return {file.name: read_json(file) for folder in folders for file in folder.glob("*.json")}
+
+    def _check_task_content_hash(self, task, content_hash):
+        for existing in self._recorded_runs().values():
+            if existing.get("task") != task:
+                continue
+            recorded_hash = existing.get("data_content_hash")
+            if recorded_hash is not None and recorded_hash != content_hash:
+                raise ValueError(
+                    f"Dataset content hash mismatch for task {task!r} in campaign {self.campaign}: "
+                    f"recorded={recorded_hash!r}, current={content_hash!r}. "
+                    "Pin dataset_revisions or start a new campaign."
+                )
+
     def run(self):
         tokenizer = AutoTokenizer.from_pretrained(self.model_id, revision=self.revision)
         self._publish("study.json")
@@ -113,6 +152,7 @@ class Study:
                                 revision=self.revisions.get(task),
                                 train_limit=64 if self.mode == "smoke" else None,
                                 eval_limit=32 if self.mode == "smoke" else None)
+            self._check_task_content_hash(task, data.identity["content_hash"])
             self.logger.log(
                 f"Prepared {task} | fit={len(data.splits['fit'])} tune={len(data.splits['tune'])} "
                 f"heldout={len(data.splits['heldout'])} | content_hash={data.identity['content_hash']}",
@@ -174,15 +214,18 @@ class Study:
                     path = run.local.relative_to(self.local).as_posix()
                     train_env = result.get("training_environment", result.get("environment", {}))
                     eval_env = result.get("evaluation_environment", result.get("environment", {}))
+                    train_devices = result.get("training_devices") or [train_env.get("device")]
                     skip_keys = {"parameters", "environment", "training_environment",
-                                 "evaluation_environment", "data_metadata"}
+                                 "evaluation_environment", "training_devices", "data_metadata"}
                     row = {"case": case.label, "task": task, "seed": seed, "run": path,
+                           "data_content_hash": data.identity["content_hash"],
                            "split": self.split, "architecture": case.architecture, "hidden": architecture.hidden,
                            "budget": case.budget, "feature": case.feature, "method": objective.name,
                            "epochs": case_fit.epochs, "learning_rate": case_fit.learning_rate,
                            "teacher_run": used_teacher.run_id if used_teacher else None,
                            "sampler": objective.sampler, "target": objective.target, "bank": objective.bank,
                            "training_device": train_env.get("device"),
+                           "training_devices": ",".join(str(d) for d in train_devices if d),
                            "evaluation_device": eval_env.get("device"),
                            **{key: value for key, value in result.items() if key not in skip_keys},
                            **{f"params_{key}": value for key, value in result["parameters"].items()}}
@@ -199,13 +242,17 @@ class Study:
         return pd.read_csv(path)
 
     def summarize(self, contrasts, interactions=()):
-        folders = [self.summary / "runs"]
-        if self.drive_summary:
-            folders.insert(0, self.drive_summary / "runs")
-        manifests = {file.name: file for folder in folders for file in folder.glob("*.json")}
+        manifests = self._recorded_runs()
         if not manifests:
             raise ValueError("No complete runs recorded for this configuration")
-        runs = pd.DataFrame([read_json(file) for file in manifests.values()]).sort_values(["task", "case", "seed"])
+        runs = pd.DataFrame(list(manifests.values())).sort_values(["task", "case", "seed"])
+        if "data_content_hash" in runs.columns:
+            for task, group in runs.groupby("task"):
+                hashes = set(group["data_content_hash"].dropna().astype(str))
+                if len(hashes) > 1 or (hashes and group["data_content_hash"].isna().any()):
+                    raise ValueError(
+                        f"Refusing to summarize mixed dataset versions for task {task!r}: {sorted(hashes)}"
+                    )
         summary = runs.groupby(["task", "case"], sort=False).agg(
             seeds=("seed", "size"), mean_accuracy=("accuracy", "mean"), seed_std=("accuracy", "std"),
             mean_training_seconds=("training_seconds", "mean"),

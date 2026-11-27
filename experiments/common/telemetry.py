@@ -137,6 +137,12 @@ class StudyLogger:
         self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._sync_thread = None
+        # Restore prior session logs from Drive before appending so a new Colab VM never overwrites them.
+        if self.drive_dir is not None:
+            for path in (self.log_path, self.telemetry_path):
+                remote = self.drive_dir / path.name
+                if not path.exists() and remote.is_file():
+                    copy_file(remote, path)
 
     def _copy_to_drive(self):
         if self.drive_dir is None:

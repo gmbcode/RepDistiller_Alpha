@@ -146,7 +146,7 @@ def prepare_task(task, tokenizer, max_length=128, revision=None, split_seed=2026
         "content_hash": splits_content_hash(splits),
     }
     metadata = {
-        "dataset_fingerprints": {split: raw[split]._fingerprint
+        "dataset_fingerprints": {split: getattr(raw[split], "_fingerprint", None)
                                  for split in ("train", evaluation_split)},
     }
     return PreparedTask(splits, split_ids, identity, tokenizer, num_labels, metadata)

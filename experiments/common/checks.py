@@ -15,6 +15,7 @@ from .data import prepare_task
 from .objectives import (OBJECTIVES, NegativeSampler, ObjectiveConfig, StudentObjective, candidate_scores,
                          chunked_scores, hinton_kl, same_label_permutation)
 from .students import build_student
+from .study import resolve_model_revision
 from .telemetry import StudyLogger, memory_snapshot
 from .training import mixed_precision
 
@@ -124,13 +125,19 @@ def run_checks(device="cpu"):
         task_b = prepare_task("sst2", _MiniTokenizer(), max_length=16, raw=raw_b)
         assert task_a.identity["split_ids_hash"] == task_b.identity["split_ids_hash"]
         assert task_a.identity["content_hash"] != task_b.identity["content_hash"]
-        # Verify periodic logger writes study.log & telemetry.jsonl with memory metrics and flushes to Drive.
+        # Verify periodic logger restores previous Drive logs across sessions instead of overwriting.
         snap = memory_snapshot(device)
         assert "vram_peak_gib" in snap and "ram_rss_gib" in snap
-        logger = StudyLogger(path / "log_local", path / "log_drive", sync_interval_seconds=60.0)
-        logger.log("preflight ping", event="check", device=device, echo=False, sync_now=True)
-        assert (path / "log_drive" / "study.log").is_file()
-        assert (path / "log_drive" / "telemetry.jsonl").is_file()
+        logger1 = StudyLogger(path / "log_local_1", path / "log_drive", sync_interval_seconds=60.0)
+        logger1.log("session-1 ping", event="check", device=device, echo=False, sync_now=True)
+        logger2 = StudyLogger(path / "log_local_2", path / "log_drive", sync_interval_seconds=60.0)
+        logger2.log("session-2 ping", event="check", device=device, echo=False, sync_now=True)
+        merged_log = (path / "log_drive" / "study.log").read_text(encoding="utf-8")
+        assert "session-1 ping" in merged_log and "session-2 ping" in merged_log
+        assert len((path / "log_drive" / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+        # Verify revision resolver does not depend on private config._commit_hash.
+        assert resolve_model_revision("nonexistent/local-model", object(), None) is None
+        assert resolve_model_revision("nonexistent/local-model", object(), "abc123") == "abc123"
     checks = [
         "Identical logits give zero KD loss",
         "Samplers honor class, anchor, and hard-neighbor rules",
@@ -140,7 +147,8 @@ def run_checks(device="cpu"):
         "Finite scalar loss and gradients for all seven objectives",
         "Milestone Drive sync, cleanup, and manifest validation",
         "Dataset content hash detects text edits with fixed row IDs",
-        "Persistent telemetry logger syncs study.log and memory stats",
+        "Persistent telemetry logger preserves logs across sessions",
+        "Model revision resolver tolerates missing _commit_hash",
     ]
     if device.type == "cuda":
         checks.insert(5, "BF16 forward and backward for all five students")

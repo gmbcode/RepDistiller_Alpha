@@ -156,7 +156,8 @@ def fit(model, data, fit_config, store, device, step, objective=None, teacher=Fa
             store.tensor("best.pt", {"model": model.state_dict(), "epoch": epoch}, sync=sync_every_epoch)
         elapsed = time.perf_counter() - epoch_start
         mem = memory_snapshot(device)
-        record = {"epoch": epoch, "tune_accuracy": accuracy, "seconds": elapsed,
+        epoch_device = environment(device)["device"]
+        record = {"epoch": epoch, "device": epoch_device, "tune_accuracy": accuracy, "seconds": elapsed,
                   "examples_per_sec": seen / max(elapsed, 1e-6),
                   "peak_allocated_bytes": (torch.cuda.max_memory_allocated(device)
                                            if device.type == "cuda" else 0),
@@ -218,10 +219,13 @@ def teacher_run(data, model_id, revision, fit_config, local, drive, device,
         history, best, epoch = fit(model, data, fit_config, store, device, step, teacher=True,
                                    sync_every_epoch=sync_every_epoch, logger=logger, run_label=label)
         env = environment(device)
+        training_devices = sorted({str(row["device"]) for row in history if row.get("device")}) or [env["device"]]
         store.json("result.json", {"best_tune_accuracy": best, "best_epoch": epoch,
                                    "training_seconds": sum(row["seconds"] for row in history),
                                    "peak_allocated_bytes": max(row["peak_allocated_bytes"] for row in history),
                                    "training_environment": env, "evaluation_environment": env,
+                                   "training_devices": training_devices,
+                                   "mixed_training_devices": len(training_devices) > 1,
                                    "data_metadata": data.metadata}, sync=False)
         store.json("split_ids.json", data.split_ids, sync=False)
         store.complete(["best.pt", "epochs.csv", "result.json", "split_ids.json"])
@@ -343,6 +347,8 @@ def student_run(data, architecture, fit_config, objective_config, teacher, targe
     accuracy = float((predictions.prediction == predictions.label).mean())
     training_seconds = sum(row["seconds"] for row in history)
     peak_bytes = max(row["peak_allocated_bytes"] for row in history)
+    training_devices = (sorted({str(row["device"]) for row in history if row.get("device")})
+                        or [training_env.get("device", "unknown")])
     store.json("result.json", {
         "accuracy": accuracy,
         "best_tune_accuracy": best, "best_epoch": epoch, "examples": len(predictions),
@@ -351,6 +357,8 @@ def student_run(data, architecture, fit_config, objective_config, teacher, targe
         "parameters": {**counts, "training_only": training_only},
         "training_environment": training_env,
         "evaluation_environment": eval_env,
+        "training_devices": training_devices,
+        "mixed_training_devices": len(training_devices) > 1,
         "data_metadata": data.metadata,
     }, sync=False)
     store.json("split_ids.json", data.split_ids, sync=False)
