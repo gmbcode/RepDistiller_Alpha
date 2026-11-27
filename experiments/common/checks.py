@@ -10,9 +10,10 @@ from transformers import AutoTokenizer
 
 from train_nlp_crd import TransformerStudentClassifier
 from .artifacts import RunStore, load_tensors
-from .objectives import (NegativeSampler, ObjectiveConfig, StudentObjective, candidate_scores,
+from .objectives import (OBJECTIVES, NegativeSampler, ObjectiveConfig, StudentObjective, candidate_scores,
                          chunked_scores, hinton_kl, same_label_permutation)
 from .students import build_student
+from .training import mixed_precision
 
 
 def run_checks(device="cpu"):
@@ -20,19 +21,25 @@ def run_checks(device="cpu"):
     torch.manual_seed(42)
     logits = torch.randn(4, 2, device=device)
     assert abs(hinton_kl(logits, logits, 2.0).item()) < 1e-6
-    labels = torch.tensor([0, 0, 0, 1, 1, 1])
+    labels = torch.tensor([0] * 12 + [1] * 12)
     device_labels = labels.to(device)
     anchors = torch.arange(len(labels), device=device)
-    features = torch.nn.functional.normalize(torch.randn(6, 8, device=device), dim=1)
+    features = torch.nn.functional.normalize(torch.randn(len(labels), 8, device=device), dim=1)
+    mean_sims = {}
     for policy in ("uniform", "opposite", "hard_opposite"):
-        negatives = NegativeSampler(device_labels, policy, ObjectiveConfig(negatives=12, hard_pool=32))(
-            anchors, features)
+        cfg = ObjectiveConfig(negatives=6, hard_fraction=0.5, hard_pool=4)
+        negatives = NegativeSampler(device_labels, policy, cfg, teacher_features=features)(anchors, features)
         assert (negatives != anchors[:, None]).all()
         if policy != "uniform":
             assert (device_labels[negatives] != device_labels[:, None]).all()
+        mean_sims[policy] = candidate_scores(features[anchors], features, negatives).mean().item()
+    assert mean_sims["hard_opposite"] > mean_sims["opposite"], (
+        f"Expected hard_opposite similarity ({mean_sims['hard_opposite']:.4f}) > "
+        f"opposite ({mean_sims['opposite']:.4f})"
+    )
     permutation = same_label_permutation(labels, 9)
     assert (labels[permutation] == labels).all() and (permutation != anchors.cpu()).all()
-    indices = torch.randint(6, (2, 13), device=device)
+    indices = torch.randint(len(labels), (2, 13), device=device)
     queries = torch.randn(2, 8, device=device, requires_grad=True)
     direct = candidate_scores(queries, features, indices)
     chunked = chunked_scores(queries, features, indices, 4)
@@ -47,29 +54,59 @@ def run_checks(device="cpu"):
             padded = model(torch.tensor([[1, 2, 3, 0, 0]], device=device),
                            torch.tensor([[1, 1, 1, 0, 0]], device=device))[0]
         torch.testing.assert_close(short, padded, rtol=1e-5, atol=1e-6)
-    # Synthetic inputs check that every objective can score a batch without fitting a model.
-    targets = {"logits": torch.randn(6, 2), "features": features.cpu()}
-    with torch.no_grad():
-        for name in ("ce", "kd", "infonce", "kd_cosine", "kd_infonce"):
-            objective = StudentObjective(ObjectiveConfig(name=name, negatives=12), 8, targets, labels, device)
-            loss, _ = objective(logits, features[:4], device_labels[:4], anchors[:4])
-            assert torch.isfinite(loss), f"{name} returned a non-finite loss on {device}"
+        if device.type == "cuda":
+            model.train()
+            tokens = torch.tensor([[1, 2, 3, 0, 0], [4, 5, 6, 7, 0]], device=device)
+            mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 0]], device=device)
+            with mixed_precision(device, "bf16"):
+                out_logits, _ = model(tokens, mask)
+            loss_bf16 = torch.nn.functional.cross_entropy(out_logits.float(), torch.tensor([0, 1], device=device))
+            loss_bf16.backward()
+            assert torch.isfinite(loss_bf16)
+    # Check forward, scalar shape, and backward gradients for all seven objectives.
+    targets = {"logits": torch.randn(len(labels), 2), "features": features.cpu()}
+    for name in OBJECTIVES:
+        objective = StudentObjective(ObjectiveConfig(name=name, negatives=6, score_chunk=4, projection_size=8),
+                                     8, targets, labels, device)
+        batch_logits = torch.randn(4, 2, device=device, requires_grad=True)
+        batch_rep = torch.randn(4, 8, device=device, requires_grad=True)
+        loss, _ = objective(batch_logits, batch_rep, device_labels[:4], anchors[:4])
+        assert loss.ndim == 0 and torch.isfinite(loss), f"{name} returned invalid loss {loss.shape} on {device}"
+        loss.backward()
+        assert batch_logits.grad is not None and torch.isfinite(batch_logits.grad).all()
+        if OBJECTIVES[name][1] is not None:
+            assert batch_rep.grad is not None and torch.isfinite(batch_rep.grad).all()
+        objective.update_bank(anchors[:4])
     with tempfile.TemporaryDirectory() as temporary:
         path = Path(temporary)
+        assert not RunStore.exists_complete(path / "probe", path / "drive", ("check",), {"seed": 42})
+        assert not (path / "drive").exists()
         run = RunStore(path / "first", path / "drive", ("check",), {"seed": 42})
-        run.tensor("last.pt", {"epoch": 1})
+        run.tensor("best.pt", {"epoch": 1}, sync=False)
+        run.tensor("latest.pt", {"epoch": 1}, sync=False)
+        assert not (run.drive / "best.pt").exists()
+        assert not RunStore.exists_complete(path / "resumed", path / "drive", ("check",), {"seed": 42})
+        run.complete(["best.pt"])
+        run.remove("latest.pt")
+        assert not (run.local / "latest.pt").exists()
+        assert RunStore.exists_complete(path / "resumed", path / "drive", ("check",), {"seed": 42})
         restored = RunStore(path / "resumed", path / "drive", ("check",), {"seed": 42})
-        assert load_tensors(restored.restore("last.pt"))["epoch"] == 1
-        assert not restored.is_complete()
-        run.complete(["last.pt"])
         assert restored.is_complete()
-        (run.drive / "last.pt").write_bytes(b"invalid")
-        assert RunStore(path / "fresh", path / "drive", ("check",), {"seed": 42}).is_complete() is False
-    return pd.DataFrame({"check": ["Identical logits give zero KD loss", "Samplers honor class and anchor rules",
-                                   "Shuffling keeps labels and changes pairs", "Chunked scores and gradients match",
-                                   "Right-padding invariance for all five students", "Finite loss for all five objectives",
-                                   "Checkpoint restore and manifest validation"],
-                         "status": "pass"})
+        assert load_tensors(restored.restore("best.pt"))["epoch"] == 1
+        (run.drive / "best.pt").write_bytes(b"invalid")
+        assert not RunStore.exists_complete(path / "fresh", path / "drive", ("check",), {"seed": 42})
+    checks = [
+        "Identical logits give zero KD loss",
+        "Samplers honor class, anchor, and hard-neighbor rules",
+        "Shuffling keeps labels and changes pairs",
+        "Chunked scores and gradients match",
+        "Right-padding invariance for all five students",
+        "Finite scalar loss and gradients for all seven objectives",
+        "Milestone Drive sync, cleanup, and manifest validation",
+    ]
+    if device.type == "cuda":
+        checks.insert(5, "BF16 forward and backward for all five students")
+    return pd.DataFrame({"check": checks, "status": "pass"})
 
 
 @torch.inference_mode()

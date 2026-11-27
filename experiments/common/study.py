@@ -23,6 +23,8 @@ class Case:
     architecture: str = "bilstm"
     budget: int | None = None
     feature: str = "final_cls"
+    epochs: int | None = None
+    learning_rate: float | None = None
 
 
 def cases(methods, architecture="bilstm", budget=None):
@@ -35,13 +37,17 @@ CORE = ("kd", "kd_cosine", "kd_infonce")
 class Study:
     def __init__(self, experiment, cases, tasks, *, local, drive, mode="smoke", run_seeds=None,
                  run_cases=None, report_heldout=False, model_id="bert-base-uncased", model_revision=None,
-                 dataset_revisions=None, max_length=128, microbatch=32, accumulation=1, precision="bf16"):
+                 dataset_revisions=None, max_length=128, microbatch=32, accumulation=1, precision="bf16",
+                 student_epochs=10, student_lr=1e-3, teacher_epochs=3, teacher_lr=2e-5,
+                 weight_decay=0.01, sync_every_epoch=False):
         if mode not in {"smoke", "screening", "confirmation"}:
             raise ValueError("Choose smoke, screening, or confirmation")
         if report_heldout and mode != "confirmation":
             raise ValueError("Held-out reporting is available in confirmation mode")
         if len({case.label for case in cases}) != len(cases):
             raise ValueError("Case labels must be unique within the notebook")
+        if student_epochs < 1 or teacher_epochs < 1 or student_lr <= 0 or teacher_lr <= 0:
+            raise ValueError("Epochs and learning rates must be positive")
         self.experiment = experiment
         self.tasks = tasks
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -51,6 +57,7 @@ class Study:
         self.split = "heldout" if report_heldout else "tune"
         self.revisions = dataset_revisions or {}
         self.model_id = model_id
+        self.sync_every_epoch = sync_every_epoch
         model_config = AutoConfig.from_pretrained(model_id, revision=model_revision)
         if model_config.model_type != "bert":
             raise ValueError("The teacher cache expects a BERT sequence classifier")
@@ -65,22 +72,22 @@ class Study:
         if not selected or selected - {case.label for case in cases}:
             raise ValueError("Select one or more case labels defined by the notebook")
         self.cases = [case for case in cases if case.label in selected]
-        self.student_fit = FitConfig(epochs=1 if mode == "smoke" else 5,
+        self.student_fit = FitConfig(epochs=1 if mode == "smoke" else student_epochs,
                                      batch_size=min(microbatch, 8) if mode == "smoke" else microbatch,
-                                     accumulation=accumulation, precision=precision)
-        self.teacher_fit = replace(self.student_fit, learning_rate=2e-5,
-                                   epochs=1 if mode == "smoke" else 3)
+                                     accumulation=accumulation, learning_rate=student_lr,
+                                     weight_decay=weight_decay, precision=precision)
+        self.teacher_fit = replace(self.student_fit, learning_rate=teacher_lr,
+                                   epochs=1 if mode == "smoke" else teacher_epochs)
         identity = {"experiment": experiment, "cases": [asdict(case) for case in cases], "tasks": list(tasks),
                     "split": self.split, "mode": mode, "seeds": all_seeds, "teacher": model_id,
                     "revision": self.revision, "dataset_revisions": self.revisions, "max_length": max_length,
                     "student_fit": asdict(self.student_fit), "teacher_fit": asdict(self.teacher_fit),
-                    "code": training_code_id(), "environment": environment(self.device)}
+                    "code": training_code_id()}
         self.campaign = config_id(identity)
         self.summary = self.local / experiment / "summary" / self.campaign
         self.drive_summary = self.drive / experiment / "summary" / self.campaign if self.drive else None
         self.summary.mkdir(parents=True, exist_ok=True)
-        write_json(self.summary / "study.json", identity)
-        self._publish("study.json")
+        write_json(self.summary / "study.json", {**identity, "environment": environment(self.device)})
 
     def _publish(self, relative):
         if self.drive_summary:
@@ -88,6 +95,7 @@ class Study:
 
     def run(self):
         tokenizer = AutoTokenizer.from_pretrained(self.model_id, revision=self.revision)
+        self._publish("study.json")
         for task in self.tasks:
             data = prepare_task(task, tokenizer, max_length=self.max_length,
                                 revision=self.revisions.get(task),
@@ -99,17 +107,24 @@ class Study:
                 if self.mode == "smoke":
                     # Smoke retains the objective and sampler, with fewer candidates and examples.
                     objective = replace(objective, negatives=min(16, objective.negatives),
-                                        score_chunk=min(8, objective.score_chunk), hard_pool=64)
+                                        score_chunk=min(8, objective.score_chunk),
+                                        hard_pool=min(8, objective.hard_pool))
                 architecture = Architecture(name=case.architecture)
                 if case.budget is not None:
                     architecture = replace(architecture, hidden=matched_width(case.architecture, case.budget,
                                                                              max_length=self.max_length))
+                case_fit = self.student_fit
+                if case.epochs is not None and self.mode != "smoke":
+                    case_fit = replace(case_fit, epochs=case.epochs)
+                if case.learning_rate is not None:
+                    case_fit = replace(case_fit, learning_rate=case.learning_rate)
                 uses_kd, uses_feature = OBJECTIVES[objective.name]
                 targets, target_id, used_teacher = {}, None, None
                 if uses_kd or uses_feature:
                     if teacher is None:
                         teacher = teacher_run(data, self.model_id, self.revision, self.teacher_fit,
-                                              self.local, self.drive, self.device)
+                                              self.local, self.drive, self.device,
+                                              sync_every_epoch=self.sync_every_epoch)
                         print(f"Teacher {teacher.run_id} | tuning accuracy "
                               f"{read_json(teacher.restore('result.json'))['best_tune_accuracy']:.2%}")
                     used_teacher = teacher
@@ -120,17 +135,19 @@ class Study:
                     targets, target_id = caches[key]
                 for seed in self.seeds:
                     print(f"{task} | {case.label} | seed {seed}", flush=True)
-                    run = student_run(data, architecture, replace(self.student_fit, seed=seed), objective,
+                    run = student_run(data, architecture, replace(case_fit, seed=seed), objective,
                                       used_teacher, targets, target_id, self.experiment, self.local, self.drive,
-                                      self.device, self.split)
+                                      self.device, self.split, sync_every_epoch=self.sync_every_epoch)
                     result = read_json(run.restore("result.json"))
                     path = run.local.relative_to(self.local).as_posix()
+                    skip_keys = {"parameters", "environment", "data_metadata"}
                     row = {"case": case.label, "task": task, "seed": seed, "run": path,
                            "split": self.split, "architecture": case.architecture, "hidden": architecture.hidden,
                            "budget": case.budget, "feature": case.feature, "method": objective.name,
+                           "epochs": case_fit.epochs, "learning_rate": case_fit.learning_rate,
                            "teacher_run": used_teacher.run_id if used_teacher else None,
                            "sampler": objective.sampler, "target": objective.target, "bank": objective.bank,
-                           **{key: value for key, value in result.items() if key != "parameters"},
+                           **{key: value for key, value in result.items() if key not in skip_keys},
                            **{f"params_{key}": value for key, value in result["parameters"].items()}}
                     relative = Path("runs") / f"{config_id({'task': task, 'case': case.label, 'seed': seed})}.json"
                     write_json(self.summary / relative, row)
@@ -169,11 +186,13 @@ class Study:
                 if comparison:
                     rows.append({"task": task, "contrast": f"({first} vs {second}) vs ({third} vs {fourth})",
                                  **comparison})
-        paired = pd.DataFrame(rows, columns=["task", "contrast", "seeds", "examples", "delta_pp", "low_pp", "high_pp"])
+        paired = pd.DataFrame(rows, columns=["task", "contrast", "seeds", "examples",
+                                             "delta_pp", "seed_std_pp", "low_pp", "high_pp"])
         epoch_rows = []
         for row in runs.itertuples():
             epoch_rows.append(self._read_run(row.run, "epochs.csv").assign(task=row.task, case=row.case, seed=row.seed))
         history = pd.concat(epoch_rows, ignore_index=True)
+        self._publish("study.json")
         for name, table in (("runs.csv", runs), ("summary.csv", summary), ("paired.csv", paired),
                             ("epochs.csv", history)):
             write_csv(table, self.summary / name)
@@ -211,15 +230,17 @@ def paired_result(predictions, labels, coefficients, draws=1000):
             difference = correct if difference is None else difference + correct
         differences.append(difference)
     values = np.stack(differences)
+    per_seed_pp = values.mean(axis=1) * 100
     rng = np.random.default_rng(2026)
     if len(shared) >= 2:
         means = [values[np.ix_(rng.integers(values.shape[0], size=values.shape[0]),
                               rng.integers(values.shape[1], size=values.shape[1]))].mean() for _ in range(draws)]
         low, high = (np.quantile(means, [0.025, 0.975]) * 100).tolist()
+        seed_std = float(per_seed_pp.std(ddof=1))
     else:
-        low, high = None, None
+        low, high, seed_std = None, None, None
     return {"seeds": len(shared), "examples": values.shape[1], "delta_pp": 100 * values.mean(),
-            "low_pp": low, "high_pp": high}
+            "seed_std_pp": seed_std, "low_pp": low, "high_pp": high}
 
 
 def plot_accuracy(summary, path):

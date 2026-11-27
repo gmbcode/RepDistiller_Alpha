@@ -45,7 +45,7 @@ def read_json(path):
 class RunStore:
     """A run is complete once its manifest and every recorded file verify."""
 
-    def __init__(self, local_root, drive_root, parts, config):
+    def __init__(self, local_root, drive_root, parts, config, *, sync_config=False):
         self.config = config
         self.run_id = config_id(config)
         self.local = Path(local_root).joinpath(*parts, self.run_id)
@@ -55,11 +55,36 @@ class RunStore:
             recorded = folder / "config.json"
             if recorded.exists() and read_json(recorded) != config:
                 raise ValueError(f"Configuration does not match {recorded}")
-        self.json("config.json", config)
+        self.json("config.json", config, sync=sync_config)
+
+    @classmethod
+    def _verify_folder(cls, folder, run_id):
+        marker = folder / "complete.json"
+        if not marker.exists():
+            return None
+        manifest = read_json(marker)
+        if manifest["run_id"] == run_id and all(
+            (folder / name).is_file() and file_digest(folder / name) == digest
+            for name, digest in manifest["files"].items()
+        ):
+            return manifest
+        return None
+
+    @classmethod
+    def exists_complete(cls, local_root, drive_root, parts, config):
+        """Check completion without creating directories or writing config files."""
+        run_id = config_id(config)
+        local = Path(local_root).joinpath(*parts, run_id)
+        drive = Path(drive_root).joinpath(*parts, run_id) if drive_root else None
+        return any(cls._verify_folder(folder, run_id) is not None for folder in filter(None, (drive, local)))
 
     def mirror(self, name):
         if self.drive is not None:
             copy_file(self.local / name, self.drive / name)
+
+    def remove(self, name):
+        for folder in filter(None, (self.local, self.drive)):
+            (folder / name).unlink(missing_ok=True)
 
     def restore(self, name):
         path = self.local / name
@@ -79,20 +104,15 @@ class RunStore:
 
     def complete(self, names):
         files = {name: file_digest(self.local / name) for name in ("config.json", *names)}
+        self.mirror("config.json")
         for name in names:
             self.mirror(name)
-        self.json("complete.json", {"run_id": self.run_id, "files": files})
+        self.json("complete.json", {"run_id": self.run_id, "files": files}, sync=True)
 
     def is_complete(self):
         for folder in filter(None, (self.drive, self.local)):
-            marker = folder / "complete.json"
-            if not marker.exists():
-                continue
-            manifest = read_json(marker)
-            if manifest["run_id"] == self.run_id and all(
-                (folder / name).is_file() and file_digest(folder / name) == digest
-                for name, digest in manifest["files"].items()
-            ):
+            manifest = self._verify_folder(folder, self.run_id)
+            if manifest is not None:
                 if folder == self.local and self.drive is not None:
                     self.complete([name for name in manifest["files"] if name != "config.json"])
                 return True

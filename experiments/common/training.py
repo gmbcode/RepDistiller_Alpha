@@ -22,10 +22,11 @@ from .students import build_student, parameter_counts
 
 @dataclass(frozen=True)
 class FitConfig:
-    epochs: int = 5
+    epochs: int = 10
     batch_size: int = 32
     accumulation: int = 1
-    learning_rate: float = 2e-4
+    learning_rate: float = 1e-3
+    weight_decay: float = 0.01
     seed: int = 42
     precision: str = "bf16"
 
@@ -95,10 +96,10 @@ def write_csv(frame, path):
     atomic_write(path, lambda temporary: frame.to_csv(temporary, index=False))
 
 
-def fit(model, data, fit_config, store, device, step, objective=None, teacher=False):
-    """Each checkpoint is a completed epoch, with optimizer and scheduler state."""
+def fit(model, data, fit_config, store, device, step, objective=None, teacher=False, sync_every_epoch=False):
+    """Checkpoint locally each epoch; publish to Drive on completion unless sync_every_epoch is True."""
     params = list(model.parameters()) + (list(objective.parameters()) if objective is not None else [])
-    optimizer = torch.optim.AdamW(params, lr=fit_config.learning_rate)
+    optimizer = torch.optim.AdamW(params, lr=fit_config.learning_rate, weight_decay=fit_config.weight_decay)
     batches = math.ceil(len(data.splits["fit"]) / fit_config.batch_size)
     updates = math.ceil(batches / fit_config.accumulation) * fit_config.epochs
     scheduler = get_linear_schedule_with_warmup(optimizer, int(0.1 * updates), updates)
@@ -118,7 +119,7 @@ def fit(model, data, fit_config, store, device, step, objective=None, teacher=Fa
 
     for epoch in range(start, fit_config.epochs + 1):
         epoch_start = time.perf_counter()
-        epoch_seed = fit_config.seed + epoch
+        epoch_seed = fit_config.seed * 1000 + epoch
         seed_run(epoch_seed)
         model.train()
         if objective is not None:
@@ -146,7 +147,7 @@ def fit(model, data, fit_config, store, device, step, objective=None, teacher=Fa
         accuracy = float((validation.prediction == validation.label).mean())
         if accuracy > best_accuracy:
             best_epoch, best_accuracy = epoch, accuracy
-            store.tensor(f"best-epoch-{epoch}.pt", {"model": model.state_dict(), "epoch": epoch})
+            store.tensor("best.pt", {"model": model.state_dict(), "epoch": epoch}, sync=sync_every_epoch)
         record = {"epoch": epoch, "tune_accuracy": accuracy,
                   "seconds": time.perf_counter() - epoch_start,
                   "peak_allocated_bytes": (torch.cuda.max_memory_allocated(device)
@@ -157,13 +158,13 @@ def fit(model, data, fit_config, store, device, step, objective=None, teacher=Fa
             "model": model.state_dict(), "objective": objective.state_dict() if objective is not None else {},
             "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
             "epoch": epoch, "best_epoch": best_epoch, "best_accuracy": best_accuracy, "history": history,
-        })
+        }, sync=sync_every_epoch)
         write_csv(pd.DataFrame(history), store.local / "epochs.csv")
-        store.mirror("epochs.csv")
+        if sync_every_epoch:
+            store.mirror("epochs.csv")
         print(f"Epoch {epoch}/{fit_config.epochs} | tuning accuracy {accuracy:.2%}", flush=True)
 
-    source = store.restore(f"best-epoch-{best_epoch}.pt")
-    copy_file(source, store.local / "best.pt")
+    source = store.restore("best.pt")
     model.load_state_dict(load_tensors(source)["model"])
     write_csv(pd.DataFrame(history), store.local / "epochs.csv")
     return history, best_accuracy, best_epoch
@@ -177,9 +178,9 @@ def load_teacher(model_id, revision, num_labels, checkpoint=None):
     return model
 
 
-def teacher_run(data, model_id, revision, fit_config, local, drive, device):
+def teacher_run(data, model_id, revision, fit_config, local, drive, device, sync_every_epoch=False):
     identity = {"data": data.identity, "teacher": model_id, "revision": revision,
-                "fit": asdict(fit_config), "code": training_code_id(), "environment": environment(device)}
+                "fit": asdict(fit_config), "code": training_code_id()}
     store = RunStore(local, drive, ("_teachers", data.identity["task"]), identity)
     if not store.is_complete():
         seed_run(fit_config.seed)
@@ -191,14 +192,23 @@ def teacher_run(data, model_id, revision, fit_config, local, drive, device):
             loss = F.cross_entropy(logits.float(), batch["labels"].to(device))
             return loss, {"loss": loss}
 
-        _, best, epoch = fit(model, data, fit_config, store, device, step, teacher=True)
-        store.json("result.json", {"best_tune_accuracy": best, "best_epoch": epoch}, sync=False)
+        _, best, epoch = fit(model, data, fit_config, store, device, step, teacher=True,
+                             sync_every_epoch=sync_every_epoch)
+        store.json("result.json", {"best_tune_accuracy": best, "best_epoch": epoch,
+                                   "environment": environment(device),
+                                   "data_metadata": data.metadata}, sync=False)
         store.json("split_ids.json", data.split_ids, sync=False)
         store.complete(["best.pt", "epochs.csv", "result.json", "split_ids.json"])
+        store.remove("latest.pt")
     return store
 
 
+VALID_TEACHER_FEATURES = {"final_cls", "final_mean", "middle_cls"}
+
+
 def teacher_targets(data, teacher, feature, local, drive, device, batch_size, needs_features):
+    if needs_features and feature not in VALID_TEACHER_FEATURES:
+        raise ValueError(f"Unknown teacher feature {feature!r}; choose from {sorted(VALID_TEACHER_FEATURES)}")
     checkpoint_path = teacher.restore("best.pt")
     identity = {"data": data.identity, "teacher_run": teacher.run_id,
                 "checkpoint_sha256": file_digest(checkpoint_path),
@@ -248,11 +258,11 @@ def create_student(data, architecture):
 
 
 def student_run(data, architecture, fit_config, objective_config, teacher, targets, target_id,
-                experiment, local, drive, device, report_split):
+                experiment, local, drive, device, report_split, sync_every_epoch=False):
     identity = {"data": data.identity, "architecture": asdict(architecture), "fit": asdict(fit_config),
                 "objective": asdict(objective_config), "targets": target_id,
                 "teacher_run": teacher.run_id if teacher else None, "report_split": report_split,
-                "code": training_code_id(), "environment": environment(device)}
+                "code": training_code_id()}
     store = RunStore(local, drive, (experiment, data.identity["task"]), identity)
     if store.is_complete():
         print(f"Already complete | {store.run_id}")
@@ -269,11 +279,13 @@ def student_run(data, architecture, fit_config, objective_config, teacher, targe
             logits, features = model(**model_inputs(batch, device))
         return loss_module(logits, features, batch["labels"].to(device), batch["index"].to(device))
 
-    tuning_run = None
-    if report_split == "heldout" and not (store.local / "latest.pt").exists():
-        tuning_run = RunStore(local, drive, (experiment, data.identity["task"]),
-                              {**identity, "report_split": "tune"})
-    if tuning_run is not None and tuning_run.is_complete():
+    has_resume = ((store.local / "latest.pt").exists()
+                  or (store.drive is not None and (store.drive / "latest.pt").is_file()))
+    tune_identity = {**identity, "report_split": "tune"}
+    if report_split == "heldout" and not has_resume and RunStore.exists_complete(
+        local, drive, (experiment, data.identity["task"]), tune_identity
+    ):
+        tuning_run = RunStore(local, drive, (experiment, data.identity["task"]), tune_identity)
         tuning_result = read_json(tuning_run.restore("result.json"))
         history = pd.read_csv(tuning_run.restore("epochs.csv")).to_dict("records")
         best, epoch = tuning_result["best_tune_accuracy"], tuning_result["best_epoch"]
@@ -282,7 +294,8 @@ def student_run(data, architecture, fit_config, objective_config, teacher, targe
         model.load_state_dict(load_tensors(store.local / "best.pt")["model"])
         print(f"Using selected checkpoint from tuning run {tuning_run.run_id}")
     else:
-        history, best, epoch = fit(model, data, fit_config, store, device, step, loss_module)
+        history, best, epoch = fit(model, data, fit_config, store, device, step, loss_module,
+                                   sync_every_epoch=sync_every_epoch)
     predictions = predict(model, data.loader(report_split, fit_config.batch_size), device)
     write_csv(predictions, store.local / "predictions.csv")
     store.json("result.json", {
@@ -291,7 +304,10 @@ def student_run(data, architecture, fit_config, objective_config, teacher, targe
         "training_seconds": sum(row["seconds"] for row in history),
         "peak_allocated_bytes": max(row["peak_allocated_bytes"] for row in history),
         "parameters": {**counts, "training_only": training_only},
+        "environment": environment(device),
+        "data_metadata": data.metadata,
     }, sync=False)
     store.json("split_ids.json", data.split_ids, sync=False)
     store.complete(["best.pt", "epochs.csv", "predictions.csv", "result.json", "split_ids.json"])
+    store.remove("latest.pt")
     return store

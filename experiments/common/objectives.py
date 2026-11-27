@@ -70,7 +70,11 @@ def assign_features(features, labels, kind, seed):
 
 
 class NegativeSampler:
-    def __init__(self, labels, policy, config):
+    def __init__(self, labels, policy, config, teacher_features=None):
+        if policy not in {"uniform", "opposite", "hard_opposite"}:
+            raise ValueError(f"Unknown negative sampler {policy!r}")
+        if not 0.0 <= config.hard_fraction <= 1.0:
+            raise ValueError("hard_fraction must be between 0 and 1")
         self.labels = labels
         self.policy = policy
         self.config = config
@@ -79,16 +83,42 @@ class NegativeSampler:
         }
         if len(labels) < 2 or any(len(pool) == 0 for pool in self.opposite.values()):
             raise ValueError("Negative sampling needs at least two eligible training examples")
+        self.hard_neighbors = None
+        if policy == "hard_opposite" and teacher_features is not None:
+            self.hard_neighbors = self._precompute_hard_neighbors(teacher_features)
+
+    @torch.no_grad()
+    def _precompute_hard_neighbors(self, teacher_features):
+        hard_count = round(self.config.negatives * self.config.hard_fraction)
+        if hard_count == 0:
+            return None
+        min_pool = min(len(pool) for pool in self.opposite.values())
+        band = min(max(hard_count, self.config.hard_pool), min_pool)
+        neighbors = torch.empty((len(self.labels), band), dtype=torch.int32, device=self.labels.device)
+        for label, pool in self.opposite.items():
+            anchors = torch.where(self.labels == label)[0]
+            pool_features = teacher_features[pool]
+            # Bound the similarity tile to ~128 MB in FP32 regardless of corpus size.
+            chunk = max(64, min(1024, 32_000_000 // max(1, len(pool))))
+            for start in range(0, len(anchors), chunk):
+                rows = anchors[start:start + chunk]
+                sims = teacher_features[rows] @ pool_features.T
+                top = sims.topk(band, dim=1, largest=True, sorted=False).indices
+                neighbors[rows] = pool[top].to(torch.int32)
+        return neighbors
 
     def _other_labels(self, anchors, count):
         samples = anchors.new_empty((len(anchors), count))
         anchor_labels = self.labels[anchors]
         for label, pool in self.opposite.items():
             rows = torch.where(anchor_labels == label)[0]
+            if len(rows) == 0:
+                continue
             choices = torch.randint(len(pool), (len(rows), count), device=anchors.device)
             samples[rows] = pool[choices]
         return samples
 
+    @torch.no_grad()
     def __call__(self, anchors, teacher_features):
         count = self.config.negatives
         if self.policy == "uniform":
@@ -96,15 +126,24 @@ class NegativeSampler:
             return draws + (draws >= anchors[:, None])
         if self.policy == "opposite":
             return self._other_labels(anchors, count)
-        if self.policy != "hard_opposite":
-            raise ValueError(f"Unknown negative sampler {self.policy!r}")
         hard_count = round(count * self.config.hard_fraction)
         if hard_count == 0:
             return self._other_labels(anchors, count)
-        # Rank a bounded random pool with frozen teacher cosine similarity.
-        pool = self._other_labels(anchors, max(hard_count, self.config.hard_pool))
-        scores = candidate_scores(teacher_features[anchors], teacher_features, pool)
-        hard = pool.gather(1, scores.topk(hard_count, dim=1).indices)
+        if self.hard_neighbors is None:
+            self.hard_neighbors = self._precompute_hard_neighbors(teacher_features)
+        band = self.hard_neighbors.size(1)
+        candidates = self.hard_neighbors[anchors].long()
+        if band == hard_count:
+            hard = candidates
+        elif band > hard_count:
+            # Sample distinct boundary neighbors from the precomputed top-M band.
+            pick = torch.rand((len(anchors), band), device=anchors.device).topk(hard_count, dim=1).indices
+            hard = candidates.gather(1, pick)
+        else:
+            pick = torch.randint(band, (len(anchors), hard_count), device=anchors.device)
+            hard = candidates.gather(1, pick)
+        if hard_count == count:
+            return hard
         return torch.cat((hard, self._other_labels(anchors, count - hard_count)), dim=1)
 
 
@@ -136,7 +175,7 @@ class StudentObjective(nn.Module):
         assigned = assign_features(targets["features"], labels, config.target, config.shuffle_seed)
         self.register_buffer("features", assigned.to(device), persistent=False)
         if self.feature_loss != "cosine":
-            self.sampler = NegativeSampler(self.labels, config.sampler, config)
+            self.sampler = NegativeSampler(self.labels, config.sampler, config, teacher_features=self.features)
         if self.feature_loss == "original_crd":
             self.original = CRDLoss(SimpleNamespace(
                 s_dim=student_dim, t_dim=assigned.size(1), feat_dim=config.projection_size,
@@ -175,7 +214,8 @@ class StudentObjective(nn.Module):
             diagnostics = {"same_label_rate": (self.labels[negatives] == self.labels[rows, None]).float().mean(),
                            "negative_similarity": similarities.mean()}
         if self.feature_loss == "original_crd":
-            return self.original(representation, teacher, rows, torch.cat((rows[:, None], negatives), dim=1)), diagnostics
+            return self.original(representation, teacher, rows,
+                                 torch.cat((rows[:, None], negatives), dim=1)).squeeze(), diagnostics
         student = F.normalize(self.projection(representation), dim=1)
         positives = (student * teacher).sum(dim=1, keepdim=True)
         negative_scores = chunked_scores(student, self.memory, negatives, self.config.score_chunk)

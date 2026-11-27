@@ -14,12 +14,12 @@ Use [run_colab.ipynb](run_colab.ipynb) to verify the shared experiment code and 
 | Check | Expected behavior |
 | --- | --- |
 | Hinton KD | Identical teacher and student logits give a loss near zero. |
-| Negative sampling | The anchor is never drawn as its own negative. Opposite-label and hard opposite-label samplers respect label constraints. |
+| Negative sampling | The anchor is never drawn as its own negative. Opposite-label and precomputed hard opposite-label samplers respect label constraints and raise neighbor similarity. |
 | Within-label feature shuffle | Every tested example changes its feature pairing while retaining its class. |
 | Candidate scoring | Chunked and direct candidate scores and gradients agree. |
-| Student padding | Additional right padding preserves logits for the Transformer, LSTM, BiLSTM, GRU, and BiGRU. |
-| Experiment 01 objectives | All five objectives yield a finite loss on a synthetic batch. |
-| Checkpoint and export recovery | A saved checkpoint opens from a fresh working directory, and manifest validation catches a damaged file. |
+| Student padding & BF16 | Additional right padding preserves logits for the Transformer, LSTM, BiLSTM, GRU, and BiGRU, and CUDA BF16 forward/backward passes stay finite. |
+| All seven objectives | `ce`, `kd`, `infonce`, `kd_cosine`, `kd_infonce`, `kd_soft`, and `kd_original_crd` return finite scalar losses and backward gradients. |
+| Milestone Drive sync & recovery | Intermediate files stay local, completed runs publish to Drive and clean up `latest.pt`, non-mutating probes avoid stray folders, and manifest validation catches a damaged file. |
 
 ## Outputs
 

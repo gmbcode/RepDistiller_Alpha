@@ -1,7 +1,7 @@
 """Dataset splits, stable IDs, and dynamically padded batches."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -25,6 +25,7 @@ class PreparedTask:
     identity: dict
     tokenizer: object
     num_labels: int
+    metadata: dict = field(default_factory=dict)
 
     def loader(self, split, batch_size, seed=None):
         generator = None if seed is None else torch.Generator().manual_seed(seed)
@@ -120,10 +121,12 @@ def prepare_task(task, tokenizer, max_length=128, revision=None, split_seed=2026
         "task": task, "dataset": list(dataset_args), "revision": revision,
         "max_length": max_length, "split_seed": split_seed, "tune_fraction": tune_fraction,
         "split_ids_hash": config_id(split_ids), "tokenizer_hash": config_id(tokenizer_config),
+    }
+    metadata = {
         "dataset_fingerprints": {split: raw[split]._fingerprint
                                  for split in ("train", evaluation_split)},
     }
-    return PreparedTask(splits, split_ids, identity, tokenizer, num_labels)
+    return PreparedTask(splits, split_ids, identity, tokenizer, num_labels, metadata)
 
 
 def model_inputs(batch, device, include_segment_ids=False):

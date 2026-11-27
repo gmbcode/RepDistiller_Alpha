@@ -15,14 +15,14 @@ The primary comparison is `kd_infonce` against `kd_cosine`. Both use the same no
 ## Run on Colab
 
 1. Open [run_colab.ipynb](run_colab.ipynb) in Colab and select an L4 GPU runtime.
-2. Put the source archive in `MyDrive/RepDistiller.zip`, or enter the source repository URL and a full commit SHA in the setup cell. The notebook mounts Drive and reads the code from that source. If you need to build the ZIP from your Windows checkout, run the following from the repository root and upload the resulting file.
+2. Put the source archive in `MyDrive/RepDistiller.zip`, or enter the source repository URL and a full commit SHA in the setup cell. The notebook mounts Drive and reads the code from that source. To build a Colab-safe POSIX ZIP from any OS (avoiding Windows backslash paths), run from the repository root and upload the resulting file:
 
-   ```powershell
-   Compress-Archive -Path experiments,crd,train_nlp_crd.py -DestinationPath "$env:TEMP\RepDistiller.zip"
+   ```bash
+   python experiments/pack_colab_zip.py
    ```
 
 3. Run `MODE = "smoke"` first. It fits the teacher and all five students on 64 training examples for one epoch and evaluates on 32 tuning examples. Use these scores to check the pipeline.
-4. Set `MODE = "screening"` for the full fitting partition and three matched seeds. Use `RUN_SEEDS` or `RUN_CASES` to distribute the runs across sessions. For equivalent configurations, training resumes from the last completed epoch and completed runs are reused.
+4. Set `MODE = "screening"` for the full fitting partition (default 10 epochs, learning rate `1e-3` for BiLSTM convergence) and three matched seeds. Enable `INCLUDE_TUNING_SWEEP = True` on the tuning split to give both `kd_cosine` and `kd_infonce` a fair weight/temperature tuning budget, or `INCLUDE_ORIGINAL_CRD = True` to include the symmetric CRD critic from `CRD_paper.pdf`. Use `RUN_SEEDS` or `RUN_CASES` to distribute runs across sessions; completed runs upload to Drive at each milestone (teacher completion, target cache, completed student run, and summary) and are reused automatically across Colab sessions.
 5. Use `MODE = "confirmation"` for five matched seeds. Set `REPORT_HELDOUT = True` after freezing the cases and settings. The public GLUE SST-2 validation split is the held-out split for this experiment and served as validation in the historical pilot.
 
 Checkpoint selection uses a stratified internal tuning split drawn from the GLUE training split. The teacher cache stores training examples only. The notebook records split IDs, run settings, and software versions alongside the outputs. `MICROBATCH` and `ACCUMULATION` let you reduce the memory used by a training step while keeping the nominal effective batch size. Use the same values for all matched comparisons.
