@@ -1,0 +1,82 @@
+"""Small correctness checks and reproduction of the saved SST-2 pilot."""
+
+import tempfile
+from pathlib import Path
+
+import pandas as pd
+import torch
+from datasets import load_dataset
+from transformers import AutoTokenizer
+
+from train_nlp_crd import TransformerStudentClassifier
+from .artifacts import RunStore, load_tensors
+from .data import PreparedTask, model_inputs, tokenize
+from .objectives import (NegativeSampler, ObjectiveConfig, candidate_scores, chunked_scores,
+                         hinton_kl, same_label_permutation)
+from .students import build_student
+
+
+def run_checks():
+    torch.manual_seed(42)
+    logits = torch.randn(4, 2)
+    assert abs(hinton_kl(logits, logits, 2.0).item()) < 1e-6
+    labels = torch.tensor([0, 0, 0, 1, 1, 1])
+    anchors = torch.arange(len(labels))
+    features = torch.nn.functional.normalize(torch.randn(6, 8), dim=1)
+    for policy in ("uniform", "opposite", "hard_opposite"):
+        negatives = NegativeSampler(labels, policy, ObjectiveConfig(negatives=12, hard_pool=32))(anchors, features)
+        assert (negatives != anchors[:, None]).all()
+        if policy != "uniform":
+            assert (labels[negatives] != labels[:, None]).all()
+    permutation = same_label_permutation(labels, 9)
+    assert (labels[permutation] == labels).all() and (permutation != anchors).all()
+    indices = torch.randint(6, (2, 13))
+    queries = torch.randn(2, 8, requires_grad=True)
+    direct = candidate_scores(queries, features, indices)
+    chunked = chunked_scores(queries, features, indices, 4)
+    torch.testing.assert_close(direct, chunked)
+    torch.testing.assert_close(torch.autograd.grad(direct.square().sum(), queries)[0],
+                               torch.autograd.grad(chunked.square().sum(), queries)[0])
+    for architecture in ("lstm", "bilstm", "gru", "bigru", "transformer"):
+        model = build_student(architecture, 50, 2, 0, 12, hidden=16, embedding_size=8).eval()
+        with torch.no_grad():
+            short = model(torch.tensor([[1, 2, 3]]), torch.tensor([[1, 1, 1]]))[0]
+            padded = model(torch.tensor([[1, 2, 3, 0, 0]]), torch.tensor([[1, 1, 1, 0, 0]]))[0]
+        torch.testing.assert_close(short, padded, rtol=1e-5, atol=1e-6)
+    with tempfile.TemporaryDirectory() as temporary:
+        path = Path(temporary)
+        run = RunStore(path / "first", path / "drive", ("check",), {"seed": 42})
+        run.tensor("last.pt", {"epoch": 1})
+        restored = RunStore(path / "resumed", path / "drive", ("check",), {"seed": 42})
+        assert load_tensors(restored.restore("last.pt"))["epoch"] == 1
+        assert not restored.is_complete()
+        run.complete(["last.pt"])
+        assert restored.is_complete()
+        (run.drive / "last.pt").write_bytes(b"invalid")
+        assert RunStore(path / "fresh", path / "drive", ("check",), {"seed": 42}).is_complete() is False
+    return pd.DataFrame({"check": ["Identical logits give zero KD loss", "Samplers honor class and anchor rules",
+                                   "Shuffling keeps labels and changes pairs", "Chunked scores and gradients match",
+                                   "Right-padding invariance for all five students", "Checkpoint restore and manifest validation"],
+                         "status": "pass"})
+
+
+@torch.inference_mode()
+def evaluate_pilot(checkpoint, device):
+    state = load_tensors(Path(checkpoint))
+    args, weights = state["args"], state["student_state"]
+    tokenizer = AutoTokenizer.from_pretrained(args["teacher"])
+    raw = load_dataset("nyu-mll/glue", "sst2", split="validation")
+    data = tokenize(raw, ("sentence",), tokenizer, args["max_seq_len"],
+                    [f"validation:{index}" for index in range(len(raw))])
+    wrapped = PreparedTask({"heldout": data}, {}, {}, tokenizer, 2)
+    student = TransformerStudentClassifier(
+        weights["embedding.weight"].shape[0], 2, args["student_hidden"], args["student_layers"],
+        args["student_heads"], weights["pos_embedding.weight"].shape[0],
+        teacher_dim=weights["proj.2.weight"].shape[0],
+    ).to(device).eval()
+    student.load_state_dict(weights)
+    correct = sum(int((student(**model_inputs(batch, device))[0].argmax(1).cpu() == batch["labels"]).sum())
+                  for batch in wrapped.loader("heldout", 64))
+    return {"epoch": state["epoch"], "correct": correct, "examples": len(raw),
+            "reported_accuracy_percent": state["val_acc"], "reproduced_accuracy_percent": correct * 100 / len(raw),
+            "parameters": sum(value.numel() for value in weights.values())}

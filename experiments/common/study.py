@@ -1,0 +1,235 @@
+"""Notebook-facing experiment setup and matched-seed comparisons."""
+
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+from transformers import AutoConfig, AutoTokenizer
+
+from .artifacts import config_id, copy_file, read_json, write_json
+from .data import prepare_task
+from .objectives import OBJECTIVES, ObjectiveConfig
+from .students import matched_width
+from .training import FitConfig, Architecture, environment, student_run, teacher_run, teacher_targets, training_code_id, write_csv
+
+
+@dataclass(frozen=True)
+class Case:
+    label: str
+    objective: ObjectiveConfig
+    architecture: str = "bilstm"
+    budget: int | None = None
+    feature: str = "final_cls"
+
+
+def cases(methods, architecture="bilstm", budget=None):
+    return [Case(method, ObjectiveConfig(name=method), architecture, budget) for method in methods]
+
+
+CORE = ("kd", "kd_cosine", "kd_infonce")
+
+
+class Study:
+    def __init__(self, experiment, cases, tasks, *, local, drive, mode="smoke", run_seeds=None,
+                 run_cases=None, report_heldout=False, model_id="bert-base-uncased", model_revision=None,
+                 dataset_revisions=None, max_length=128, microbatch=32, accumulation=1, precision="bf16"):
+        if mode not in {"smoke", "screening", "confirmation"}:
+            raise ValueError("Choose smoke, screening, or confirmation")
+        if report_heldout and mode != "confirmation":
+            raise ValueError("Held-out reporting is available in confirmation mode")
+        if len({case.label for case in cases}) != len(cases):
+            raise ValueError("Case labels must be unique within the notebook")
+        self.experiment = experiment
+        self.tasks = tasks
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.local = Path(local)
+        self.drive = Path(drive) if drive else None
+        self.mode = mode
+        self.split = "heldout" if report_heldout else "tune"
+        self.revisions = dataset_revisions or {}
+        self.model_id = model_id
+        model_config = AutoConfig.from_pretrained(model_id, revision=model_revision)
+        if model_config.model_type != "bert":
+            raise ValueError("The teacher cache expects a BERT sequence classifier")
+        self.revision = model_config._commit_hash or model_revision
+        self.max_length = max_length
+        all_seeds = {"smoke": [42], "screening": [42, 43, 44],
+                     "confirmation": [42, 43, 44, 45, 46]}[mode]
+        self.seeds = all_seeds if run_seeds is None else list(run_seeds)
+        if not self.seeds or not set(self.seeds).issubset(all_seeds):
+            raise ValueError(f"Choose seeds from {all_seeds}")
+        selected = {case.label for case in cases} if run_cases is None else set(run_cases)
+        if not selected or selected - {case.label for case in cases}:
+            raise ValueError("Select one or more case labels defined by the notebook")
+        self.cases = [case for case in cases if case.label in selected]
+        self.student_fit = FitConfig(epochs=1 if mode == "smoke" else 5,
+                                     batch_size=min(microbatch, 8) if mode == "smoke" else microbatch,
+                                     accumulation=accumulation, precision=precision)
+        self.teacher_fit = replace(self.student_fit, learning_rate=2e-5,
+                                   epochs=1 if mode == "smoke" else 3)
+        identity = {"experiment": experiment, "cases": [asdict(case) for case in cases], "tasks": list(tasks),
+                    "split": self.split, "mode": mode, "seeds": all_seeds, "teacher": model_id,
+                    "revision": self.revision, "dataset_revisions": self.revisions, "max_length": max_length,
+                    "student_fit": asdict(self.student_fit), "teacher_fit": asdict(self.teacher_fit),
+                    "code": training_code_id(), "environment": environment(self.device)}
+        self.campaign = config_id(identity)
+        self.summary = self.local / experiment / "summary" / self.campaign
+        self.drive_summary = self.drive / experiment / "summary" / self.campaign if self.drive else None
+        self.summary.mkdir(parents=True, exist_ok=True)
+        write_json(self.summary / "study.json", identity)
+        self._publish("study.json")
+
+    def _publish(self, relative):
+        if self.drive_summary:
+            copy_file(self.summary / relative, self.drive_summary / relative)
+
+    def run(self):
+        tokenizer = AutoTokenizer.from_pretrained(self.model_id, revision=self.revision)
+        for task in self.tasks:
+            data = prepare_task(task, tokenizer, max_length=self.max_length,
+                                revision=self.revisions.get(task),
+                                train_limit=64 if self.mode == "smoke" else None,
+                                eval_limit=32 if self.mode == "smoke" else None)
+            teacher, caches = None, {}
+            for case in self.cases:
+                objective = case.objective
+                if self.mode == "smoke":
+                    # Smoke retains the objective and sampler, with fewer candidates and examples.
+                    objective = replace(objective, negatives=min(16, objective.negatives),
+                                        score_chunk=min(8, objective.score_chunk), hard_pool=64)
+                architecture = Architecture(name=case.architecture)
+                if case.budget is not None:
+                    architecture = replace(architecture, hidden=matched_width(case.architecture, case.budget,
+                                                                             max_length=self.max_length))
+                uses_kd, uses_feature = OBJECTIVES[objective.name]
+                targets, target_id, used_teacher = {}, None, None
+                if uses_kd or uses_feature:
+                    if teacher is None:
+                        teacher = teacher_run(data, self.model_id, self.revision, self.teacher_fit,
+                                              self.local, self.drive, self.device)
+                        print(f"Teacher {teacher.run_id} | tuning accuracy "
+                              f"{read_json(teacher.restore('result.json'))['best_tune_accuracy']:.2%}")
+                    used_teacher = teacher
+                    key = case.feature if uses_feature else None
+                    if key not in caches:
+                        caches[key] = teacher_targets(data, teacher, case.feature, self.local, self.drive,
+                                                      self.device, self.student_fit.batch_size, key is not None)
+                    targets, target_id = caches[key]
+                for seed in self.seeds:
+                    print(f"{task} | {case.label} | seed {seed}", flush=True)
+                    run = student_run(data, architecture, replace(self.student_fit, seed=seed), objective,
+                                      used_teacher, targets, target_id, self.experiment, self.local, self.drive,
+                                      self.device, self.split)
+                    result = read_json(run.restore("result.json"))
+                    path = run.local.relative_to(self.local).as_posix()
+                    row = {"case": case.label, "task": task, "seed": seed, "run": path,
+                           "split": self.split, "architecture": case.architecture, "hidden": architecture.hidden,
+                           "budget": case.budget, "feature": case.feature, "method": objective.name,
+                           "teacher_run": used_teacher.run_id if used_teacher else None,
+                           "sampler": objective.sampler, "target": objective.target, "bank": objective.bank,
+                           **{key: value for key, value in result.items() if key != "parameters"},
+                           **{f"params_{key}": value for key, value in result["parameters"].items()}}
+                    relative = Path("runs") / f"{config_id({'task': task, 'case': case.label, 'seed': seed})}.json"
+                    write_json(self.summary / relative, row)
+                    self._publish(relative)
+
+    def _read_run(self, relative, name):
+        path = self.local / relative / name
+        if not path.exists() and self.drive:
+            path = self.drive / relative / name
+        return pd.read_csv(path)
+
+    def summarize(self, contrasts, interactions=()):
+        folders = [self.summary / "runs"]
+        if self.drive_summary:
+            folders.insert(0, self.drive_summary / "runs")
+        manifests = {file.name: file for folder in folders for file in folder.glob("*.json")}
+        if not manifests:
+            raise ValueError("No complete runs recorded for this configuration")
+        runs = pd.DataFrame([read_json(file) for file in manifests.values()]).sort_values(["task", "case", "seed"])
+        summary = runs.groupby(["task", "case"], sort=False).agg(
+            seeds=("seed", "size"), mean_accuracy=("accuracy", "mean"), seed_std=("accuracy", "std"),
+            mean_training_seconds=("training_seconds", "mean"),
+            peak_allocated_bytes=("peak_allocated_bytes", "max"), params_deployed=("params_deployed", "first"),
+        ).reset_index()
+        rows = []
+        for task, task_runs in runs.groupby("task"):
+            predictions = {label: {int(row.seed): self._read_run(row.run, "predictions.csv")
+                                   for row in group.itertuples()}
+                           for label, group in task_runs.groupby("case")}
+            for candidate, baseline in contrasts:
+                comparison = paired_result(predictions, [candidate, baseline], [1, -1])
+                if comparison:
+                    rows.append({"task": task, "contrast": f"{candidate} vs {baseline}", **comparison})
+            for first, second, third, fourth in interactions:
+                comparison = paired_result(predictions, [first, second, third, fourth], [1, -1, -1, 1])
+                if comparison:
+                    rows.append({"task": task, "contrast": f"({first} vs {second}) vs ({third} vs {fourth})",
+                                 **comparison})
+        paired = pd.DataFrame(rows, columns=["task", "contrast", "seeds", "examples", "delta_pp", "low_pp", "high_pp"])
+        epoch_rows = []
+        for row in runs.itertuples():
+            epoch_rows.append(self._read_run(row.run, "epochs.csv").assign(task=row.task, case=row.case, seed=row.seed))
+        history = pd.concat(epoch_rows, ignore_index=True)
+        for name, table in (("runs.csv", runs), ("summary.csv", summary), ("paired.csv", paired),
+                            ("epochs.csv", history)):
+            write_csv(table, self.summary / name)
+            self._publish(name)
+        plot_accuracy(summary, self.summary / "accuracy.png")
+        self._publish("accuracy.png")
+        report = [f"# {self.experiment}", "", f"Mode: {self.mode}. Evaluation split: {self.split}.", "",
+                  "Accuracy is stored as a fraction. Paired differences use percentage points.",
+                  "Intervals resample paired seeds and example IDs. Small seed counts are exploratory.", ""]
+        for row in summary.itertuples():
+            report.append(f"- {row.task}, {row.case}: {row.mean_accuracy:.2%} across {row.seeds} seed(s).")
+        (self.summary / "summary.md").write_text("\n".join(report) + "\n", encoding="utf-8")
+        self._publish("summary.md")
+        print(f"Results: {self.drive_summary or self.summary}")
+        return summary, paired, history
+
+
+def paired_result(predictions, labels, coefficients, draws=1000):
+    candidates = [predictions.get(label, {}) for label in labels]
+    shared = sorted(set.intersection(*(set(results) for results in candidates)))
+    if not shared:
+        return None
+    differences = []
+    expected_gold = None
+    for seed in shared:
+        difference = None
+        for runs, coefficient in zip(candidates, coefficients, strict=True):
+            frame = runs[seed].sort_values("example_id").reset_index(drop=True)
+            gold = frame[["example_id", "label"]]
+            if expected_gold is None:
+                expected_gold = gold
+            elif not expected_gold.equals(gold):
+                raise ValueError("Paired comparisons require identical examples and labels")
+            correct = (frame.prediction == frame.label).to_numpy(dtype=np.int8) * coefficient
+            difference = correct if difference is None else difference + correct
+        differences.append(difference)
+    values = np.stack(differences)
+    rng = np.random.default_rng(2026)
+    if len(shared) >= 2:
+        means = [values[np.ix_(rng.integers(values.shape[0], size=values.shape[0]),
+                              rng.integers(values.shape[1], size=values.shape[1]))].mean() for _ in range(draws)]
+        low, high = (np.quantile(means, [0.025, 0.975]) * 100).tolist()
+    else:
+        low, high = None, None
+    return {"seeds": len(shared), "examples": values.shape[1], "delta_pp": 100 * values.mean(),
+            "low_pp": low, "high_pp": high}
+
+
+def plot_accuracy(summary, path):
+    tasks = list(summary.task.unique())
+    fig, axes = plt.subplots(len(tasks), 1, figsize=(9, max(3, len(summary) * 0.32 + len(tasks))),
+                             squeeze=False, layout="constrained")
+    for axis, task in zip(axes[:, 0], tasks, strict=True):
+        rows = summary[summary.task == task]
+        axis.barh(rows.case, rows.mean_accuracy * 100, xerr=rows.seed_std.fillna(0) * 100, color="#287870")
+        axis.invert_yaxis()
+        axis.set(title=task, xlabel="Accuracy (%) with seed standard deviation", xlim=(0, 100))
+    fig.savefig(path, dpi=140)
+    plt.close(fig)
