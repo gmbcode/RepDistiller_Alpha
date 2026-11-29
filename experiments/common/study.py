@@ -26,6 +26,7 @@ class Case:
     feature: str = "final_cls"
     epochs: int | None = None
     learning_rate: float | None = None
+    task: str | None = None
 
 
 def cases(methods, architecture="bilstm", budget=None):
@@ -58,20 +59,31 @@ def resolve_model_revision(model_id, model_config, model_revision=None):
 
 class Study:
     def __init__(self, experiment, cases, tasks, *, local, drive, mode="smoke", run_seeds=None,
-                 run_cases=None, report_heldout=False, model_id="bert-base-uncased", model_revision=None,
+                 run_cases=None, run_tasks=None, report_heldout=False, model_id="bert-base-uncased", model_revision=None,
                  dataset_revisions=None, max_length=128, microbatch=32, accumulation=1, precision="bf16",
                  student_epochs=10, student_lr=1e-3, teacher_epochs=3, teacher_lr=2e-5,
-                 weight_decay=0.01, sync_every_epoch=False, log_sync_interval=45.0):
+                 weight_decay=0.01, sync_every_epoch=False, log_sync_interval=45.0,
+                 shared_feature_cache=False):
         if mode not in {"smoke", "screening", "confirmation"}:
             raise ValueError("Choose smoke, screening, or confirmation")
         if report_heldout and mode != "confirmation":
             raise ValueError("Held-out reporting is available in confirmation mode")
-        if len({case.label for case in cases}) != len(cases):
-            raise ValueError("Case labels must be unique within the notebook")
+        if len({(case.task, case.label) for case in cases}) != len(cases):
+            raise ValueError("Case labels must be unique per task within the notebook")
         if student_epochs < 1 or teacher_epochs < 1 or student_lr <= 0 or teacher_lr <= 0:
             raise ValueError("Epochs and learning rates must be positive")
+        all_tasks = list(tasks)
+        if not all_tasks or len(set(all_tasks)) != len(all_tasks):
+            raise ValueError("Provide at least one unique task name")
+        invalid_case_tasks = {case.task for case in cases if case.task is not None} - set(all_tasks)
+        if invalid_case_tasks:
+            raise ValueError(f"Case task(s) {sorted(invalid_case_tasks)} not in {all_tasks}")
+        selected_tasks = set(all_tasks) if run_tasks is None else set(run_tasks)
+        if not selected_tasks or selected_tasks - set(all_tasks):
+            raise ValueError(f"Choose run_tasks from {all_tasks}")
         self.experiment = experiment
-        self.tasks = tasks
+        self.all_tasks = all_tasks
+        self.tasks = [task for task in all_tasks if task in selected_tasks]
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.local = Path(local)
         self.drive = Path(drive) if drive else None
@@ -80,6 +92,7 @@ class Study:
         self.revisions = dataset_revisions or {}
         self.model_id = model_id
         self.sync_every_epoch = sync_every_epoch
+        self.shared_feature_cache = shared_feature_cache
         model_config = AutoConfig.from_pretrained(model_id, revision=model_revision)
         if model_config.model_type != "bert":
             raise ValueError("The teacher cache expects a BERT sequence classifier")
@@ -87,12 +100,14 @@ class Study:
         self.max_length = max_length
         all_seeds = {"smoke": [42], "screening": [42, 43, 44],
                      "confirmation": [42, 43, 44, 45, 46]}[mode]
+        self.all_seeds = list(all_seeds)
         self.seeds = all_seeds if run_seeds is None else list(run_seeds)
         if not self.seeds or not set(self.seeds).issubset(all_seeds):
             raise ValueError(f"Choose seeds from {all_seeds}")
         selected = {case.label for case in cases} if run_cases is None else set(run_cases)
         if not selected or selected - {case.label for case in cases}:
             raise ValueError("Select one or more case labels defined by the notebook")
+        self.all_cases = list(cases)
         self.cases = [case for case in cases if case.label in selected]
         self.student_fit = FitConfig(epochs=1 if mode == "smoke" else student_epochs,
                                      batch_size=min(microbatch, 8) if mode == "smoke" else microbatch,
@@ -100,7 +115,9 @@ class Study:
                                      weight_decay=weight_decay, precision=precision)
         self.teacher_fit = replace(self.student_fit, learning_rate=teacher_lr,
                                    epochs=1 if mode == "smoke" else teacher_epochs)
-        identity = {"experiment": experiment, "cases": [asdict(case) for case in cases], "tasks": list(tasks),
+        case_records = [{k: v for k, v in asdict(case).items() if not (k == "task" and v is None)}
+                        for case in cases]
+        identity = {"experiment": experiment, "cases": case_records, "tasks": list(tasks),
                     "split": self.split, "mode": mode, "seeds": all_seeds, "teacher": model_id,
                     "revision": self.revision, "dataset_revisions": self.revisions, "max_length": max_length,
                     "student_fit": asdict(self.student_fit), "teacher_fit": asdict(self.teacher_fit),
@@ -134,7 +151,7 @@ class Study:
                     "Pin dataset_revisions or start a new campaign."
                 )
 
-    def run(self):
+    def run(self, *, prepared=None):
         tokenizer = AutoTokenizer.from_pretrained(self.model_id, revision=self.revision)
         self._publish("study.json")
         env = environment(self.device)
@@ -148,10 +165,15 @@ class Study:
             device=self.device, sync_now=True,
         )
         for task in self.tasks:
-            data = prepare_task(task, tokenizer, max_length=self.max_length,
-                                revision=self.revisions.get(task),
-                                train_limit=64 if self.mode == "smoke" else None,
-                                eval_limit=32 if self.mode == "smoke" else None)
+            if prepared and task in prepared:
+                data = prepared[task]
+                if data.identity["task"] != task or data.identity["max_length"] != self.max_length:
+                    raise ValueError(f"Prepared task {task!r} does not match study settings")
+            else:
+                data = prepare_task(task, tokenizer, max_length=self.max_length,
+                                    revision=self.revisions.get(task),
+                                    train_limit=64 if self.mode == "smoke" else None,
+                                    eval_limit=32 if self.mode == "smoke" else None)
             self._check_task_content_hash(task, data.identity["content_hash"])
             self.logger.log(
                 f"Prepared {task} | fit={len(data.splits['fit'])} tune={len(data.splits['tune'])} "
@@ -160,8 +182,12 @@ class Study:
                 payload={"task": task, "content_hash": data.identity["content_hash"]},
                 device=self.device,
             )
+            all_task_cases = [case for case in self.all_cases if case.task in (None, task)]
+            task_cases = [case for case in self.cases if case.task in (None, task)]
+            feature_names = {case.feature for case in all_task_cases if OBJECTIVES[case.objective.name][1] is not None}
+            shared_feature = next(iter(feature_names)) if (self.shared_feature_cache and len(feature_names) == 1) else None
             teacher, caches = None, {}
-            for case in self.cases:
+            for case in task_cases:
                 objective = case.objective
                 if self.mode == "smoke":
                     # Smoke retains the objective and sampler, with fewer candidates and examples.
@@ -192,9 +218,9 @@ class Study:
                             device=self.device, sync_now=True,
                         )
                     used_teacher = teacher
-                    key = case.feature if uses_feature else None
+                    key = case.feature if uses_feature else shared_feature
                     if key not in caches:
-                        caches[key] = teacher_targets(data, teacher, case.feature, self.local, self.drive,
+                        caches[key] = teacher_targets(data, teacher, key or case.feature, self.local, self.drive,
                                                       self.device, self.student_fit.batch_size, key is not None)
                         self.logger.log(
                             f"Teacher target cache {caches[key][1]} ready | feature={key or 'logits_only'}",
@@ -223,6 +249,10 @@ class Study:
                            "budget": case.budget, "feature": case.feature, "method": objective.name,
                            "epochs": case_fit.epochs, "learning_rate": case_fit.learning_rate,
                            "teacher_run": used_teacher.run_id if used_teacher else None,
+                           "teacher_tune_accuracy": (
+                               read_json(used_teacher.restore("result.json"))["best_tune_accuracy"]
+                               if used_teacher else None
+                           ),
                            "sampler": objective.sampler, "target": objective.target, "bank": objective.bank,
                            "training_device": train_env.get("device"),
                            "training_devices": ",".join(str(d) for d in train_devices if d),
@@ -273,7 +303,8 @@ class Study:
                     rows.append({"task": task, "contrast": f"({first} vs {second}) vs ({third} vs {fourth})",
                                  **comparison})
         paired = pd.DataFrame(rows, columns=["task", "contrast", "seeds", "examples",
-                                             "delta_pp", "seed_std_pp", "low_pp", "high_pp"])
+                                             "delta_pp", "seed_std_pp", "low_pp", "high_pp",
+                                             "seeds_positive"])
         epoch_rows = []
         for row in runs.itertuples():
             epoch_rows.append(self._read_run(row.run, "epochs.csv").assign(task=row.task, case=row.case, seed=row.seed))
@@ -327,7 +358,8 @@ def paired_result(predictions, labels, coefficients, draws=1000):
     else:
         low, high, seed_std = None, None, None
     return {"seeds": len(shared), "examples": values.shape[1], "delta_pp": 100 * values.mean(),
-            "seed_std_pp": seed_std, "low_pp": low, "high_pp": high}
+            "seed_std_pp": seed_std, "low_pp": low, "high_pp": high,
+            "seeds_positive": int((per_seed_pp > 0).sum())}
 
 
 def plot_accuracy(summary, path):

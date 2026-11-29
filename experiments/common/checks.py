@@ -11,13 +11,13 @@ from transformers import AutoTokenizer
 
 from train_nlp_crd import TransformerStudentClassifier
 from .artifacts import RunStore, load_tensors
-from .data import prepare_task
+from .data import TASKS, model_inputs, prepare_task
 from .objectives import (OBJECTIVES, NegativeSampler, ObjectiveConfig, StudentObjective, candidate_scores,
                          chunked_scores, hinton_kl, same_label_permutation)
 from .students import build_student
-from .study import resolve_model_revision
+from .study import paired_result, resolve_model_revision
 from .telemetry import StudyLogger, memory_snapshot
-from .training import mixed_precision
+from .training import VALID_TEACHER_FEATURES, load_teacher, mixed_precision
 
 
 def run_checks(device="cpu"):
@@ -138,6 +138,15 @@ def run_checks(device="cpu"):
         # Verify revision resolver does not depend on private config._commit_hash.
         assert resolve_model_revision("nonexistent/local-model", object(), None) is None
         assert resolve_model_revision("nonexistent/local-model", object(), "abc123") == "abc123"
+        # Verify paired_result reports seed-win counts cleanly.
+        demo_preds = {
+            "a": {42: pd.DataFrame({"example_id": ["0", "1"], "label": [0, 1], "prediction": [0, 1]}),
+                  43: pd.DataFrame({"example_id": ["0", "1"], "label": [0, 1], "prediction": [0, 0]})},
+            "b": {42: pd.DataFrame({"example_id": ["0", "1"], "label": [0, 1], "prediction": [1, 1]}),
+                  43: pd.DataFrame({"example_id": ["0", "1"], "label": [0, 1], "prediction": [0, 0]})},
+        }
+        pr = paired_result(demo_preds, ["a", "b"], [1, -1], draws=100)
+        assert pr["seeds_positive"] == 1
     checks = [
         "Identical logits give zero KD loss",
         "Samplers honor class, anchor, and hard-neighbor rules",
@@ -149,10 +158,163 @@ def run_checks(device="cpu"):
         "Dataset content hash detects text edits with fixed row IDs",
         "Persistent telemetry logger preserves logs across sessions",
         "Model revision resolver tolerates missing _commit_hash",
+        "Paired comparison tracks seed-win counts",
     ]
     if device.type == "cuda":
         checks.insert(5, "BF16 forward and backward for all five students")
     return pd.DataFrame({"check": checks, "status": "pass"})
+
+
+EXPECTED_LABELS = {
+    "sst2": ("negative", "positive"),
+    "ag_news": ("World", "Sports", "Business", "Sci/Tech"),
+    "qnli": ("entailment", "not_entailment"),
+}
+
+
+def audit_task_inputs(task, tokenizer, max_length=128, revision=None, train_limit=None,
+                      eval_limit=None, sample_count=5, raw=None):
+    """Validate exact class order and inspect pre- vs post-truncation token lengths and decoded inputs."""
+    dataset_args, text_columns, evaluation_split, num_labels = TASKS[task]
+    if raw is None:
+        raw = load_dataset(*dataset_args, revision=revision)
+    label_feature = raw["train"].features.get("label")
+    if not hasattr(label_feature, "names"):
+        raise ValueError(f"{task} dataset does not expose ClassLabel names for order verification")
+    label_names = tuple(label_feature.names)
+    expected = EXPECTED_LABELS.get(task)
+    if len(label_names) != num_labels or (expected is not None and label_names != expected):
+        raise ValueError(f"{task} label order mismatch: expected {expected}, found {label_names}")
+    data = prepare_task(task, tokenizer, max_length=max_length, revision=revision,
+                        train_limit=train_limit, eval_limit=eval_limit, raw=raw)
+    fit_rows = [int(item.split(":", 1)[1]) for item in data.split_ids["fit"]]
+    fit_raw = raw["train"].select(fit_rows)
+    fit_split = data.splits["fit"]
+    # Measure true pre-truncation lengths separately so examples exactly at max_length are not conflated.
+    untruncated_lengths = []
+    second_before_lengths = []
+    batch_step = 2048
+    for start in range(0, len(fit_raw), batch_step):
+        chunk = fit_raw[start:start + batch_step]
+        full_enc = tokenizer(*(chunk[col] for col in text_columns), truncation=False)
+        untruncated_lengths.extend(len(ids) for ids in full_enc["input_ids"])
+        if len(text_columns) == 2:
+            sec_enc = tokenizer(chunk[text_columns[1]], add_special_tokens=False, truncation=False)
+            second_before_lengths.extend(len(ids) for ids in sec_enc["input_ids"])
+
+    lengths = [len(ids) for ids in fit_split["input_ids"]]
+    actually_truncated = sum(full_len > max_length for full_len in untruncated_lengths)
+    stats = {
+        "task": task,
+        "num_labels": num_labels,
+        "label_names": ", ".join(f"{idx}:{name}" for idx, name in enumerate(label_names)),
+        "label_order_verified": True,
+        "fit_examples": len(data.splits["fit"]),
+        "tune_examples": len(data.splits["tune"]),
+        "heldout_examples": len(data.splits["heldout"]),
+        "max_length": max_length,
+        "untruncated_median_tokens": float(pd.Series(untruncated_lengths).median()),
+        "untruncated_p95_tokens": float(pd.Series(untruncated_lengths).quantile(0.95)),
+        "untruncated_max_tokens": int(max(untruncated_lengths)),
+        "actually_truncated_pct": 100.0 * actually_truncated / max(1, len(untruncated_lengths)),
+        "content_hash": data.identity["content_hash"],
+    }
+    sep_id = getattr(tokenizer, "sep_token_id", None)
+    second_after_lengths = []
+    if len(text_columns) == 2 and sep_id is not None:
+        for ids in fit_split["input_ids"]:
+            if sep_id in ids:
+                first_sep = ids.index(sep_id)
+                tail = ids[first_sep + 1:]
+                second_after_lengths.append(max(0, len(tail) - (1 if tail and tail[-1] == sep_id else 0)))
+            else:
+                second_after_lengths.append(0)
+        sec_truncated = sum(after < before for before, after in zip(second_before_lengths, second_after_lengths))
+        retained_pcts = [100.0 * after / max(1, before)
+                         for before, after in zip(second_before_lengths, second_after_lengths)]
+        stats.update({
+            "second_seg_before_median": float(pd.Series(second_before_lengths).median()),
+            "second_seg_after_median": float(pd.Series(second_after_lengths).median()),
+            "second_seg_truncated_pct": 100.0 * sec_truncated / max(1, len(second_before_lengths)),
+            "second_seg_median_retained_pct": float(pd.Series(retained_pcts).median()),
+            "second_seg_lt5_pct": 100.0 * sum(n < 5 for n in second_after_lengths) / max(1, len(second_after_lengths)),
+        })
+    else:
+        stats.update({
+            "second_seg_before_median": None,
+            "second_seg_after_median": None,
+            "second_seg_truncated_pct": None,
+            "second_seg_median_retained_pct": None,
+            "second_seg_lt5_pct": None,
+        })
+
+    samples = []
+    for row_idx in range(min(sample_count, len(fit_split))):
+        item = fit_split[row_idx]
+        ids = item["input_ids"]
+        label = int(item["labels"])
+        full_len = untruncated_lengths[row_idx]
+        sample = {
+            "task": task,
+            "example_id": item["example_id"],
+            "label_id": label,
+            "label_name": label_names[label],
+            "untruncated_tokens": full_len,
+            "retained_tokens": len(ids),
+            "tokens_discarded": max(0, full_len - len(ids)),
+            "decoded_student_input": tokenizer.decode(ids, skip_special_tokens=False),
+        }
+        if second_before_lengths:
+            sample["second_seg_before"] = second_before_lengths[row_idx]
+            sample["second_seg_after"] = second_after_lengths[row_idx]
+        samples.append(sample)
+    return data, stats, pd.DataFrame(samples)
+
+
+@torch.inference_mode()
+def verify_teacher_cache(data, teacher, targets, feature, device, batch_size=8, seed=2026,
+                         rtol=1e-4, atol=1e-4):
+    """Compare a shuffled batch of cached teacher logits/features with a live teacher forward pass."""
+    if feature not in VALID_TEACHER_FEATURES:
+        raise ValueError(f"Unknown teacher feature {feature!r}")
+    checkpoint_path = teacher.restore("best.pt")
+    model = load_teacher(teacher.config["teacher"], teacher.config["revision"], data.num_labels,
+                         checkpoint_path).to(device).eval()
+    batch = next(iter(data.loader("fit", min(batch_size, len(data.splits["fit"])), seed=seed)))
+    rows = batch["index"]
+    fit_labels = data.splits["fit"]["labels"]
+    for pos, row in enumerate(rows.tolist()):
+        if batch["example_id"][pos] != data.split_ids["fit"][row]:
+            raise AssertionError(f"Shuffled example_id mismatch at row {row}")
+        if int(batch["labels"][pos]) != int(fit_labels[row]):
+            raise AssertionError(f"Shuffled label mismatch at row {row}")
+    inputs = model_inputs(batch, device, include_segment_ids=True)
+    direct_logits = model(**inputs).logits.float().cpu()
+    outputs = model.base_model(**inputs, output_hidden_states=feature == "middle_cls")
+    live_logits = model.classifier(model.dropout(outputs.pooler_output)).float().cpu()
+    torch.testing.assert_close(direct_logits, live_logits, rtol=rtol, atol=atol)
+    hidden = outputs.last_hidden_state
+    if feature == "middle_cls":
+        hidden = outputs.hidden_states[len(outputs.hidden_states) // 2]
+    if feature == "final_mean":
+        mask = inputs["attention_mask"].unsqueeze(-1)
+        live_features = ((hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)).float().cpu()
+    else:
+        live_features = hidden[:, 0].float().cpu()
+    cached_logits = targets["logits"][rows].float().cpu()
+    cached_features = targets["features"][rows].float().cpu()
+    torch.testing.assert_close(cached_logits, live_logits, rtol=rtol, atol=atol)
+    torch.testing.assert_close(cached_features, live_features, rtol=rtol, atol=atol)
+    return {
+        "task": data.identity["task"],
+        "teacher_run": teacher.run_id,
+        "feature": feature,
+        "checked_examples": len(rows),
+        "max_logit_diff": float((cached_logits - live_logits).abs().max().item()),
+        "max_feature_diff": float((cached_features - live_features).abs().max().item()),
+        "id_and_label_alignment": "pass",
+        "status": "pass",
+    }
 
 
 @torch.inference_mode()
